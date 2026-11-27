@@ -20,6 +20,7 @@ Como rodar:
                     opções (podem se repetir): --mapa  --mov  --orcamento  --orc-emenda  --hist
 """
 import io
+import os
 import re
 import sys
 import unicodedata
@@ -787,9 +788,34 @@ def gerar_xlsx(res, somar_geral_em_glicerio=True) -> bytes:
 
 
 # ----------------------------------------------------------------------------
-# Slides (.pptx) com gráficos nativos, editáveis no PowerPoint e importáveis no Canva
+# Slides (.pptx), importáveis no Canva. As barras são desenhadas com formas de ponta arredondada
+# (o gráfico nativo do PowerPoint não arredonda barras); o gráfico de linha é nativo.
+# Visual igual ao deck de setembro/2026 feito no Canva: fonte Poppins, fundo creme,
+# títulos laranja, capas de seção com faixa azul e logo da Fundação Porta Aberta.
+# As posições (em polegadas) são as do deck do Canva, slide de 13,333 x 7,5.
 # ----------------------------------------------------------------------------
-LARANJA, AZUL, ROXO, VERDE, CINZA = "F15A24", "3779E3", "9760CF", "4F7A66", "595959"
+# logo usado nos slides: deixe o arquivo logo_fpa.png na mesma pasta deste script
+LOGO_FPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_fpa.png")
+ADITIVO = "8/9"            # nome do aditivo nos títulos do POT
+ADITIVO_DIA_INICIO = 15    # o aditivo começou no dia 15 do 1º mês (None se começou no dia 1)
+EMENDA_NOME = "Janaina"    # aparece na capa da seção da Emenda ("" para não mostrar)
+# ordem dos insumos no comparativo projetado x realizado
+ORDEM_INSUMOS = ["Gastronomia", "Manut. e reparo", "Economia criativa", "Jardinagem", "Hig. e limpeza",
+                 "Corte e costura", "Lavanderia", "Cabeleireiro", "EPI"]
+
+FONTE, FONTE_LIGHT = "Poppins", "Poppins Light"
+FUNDO, BRANCO, PRETO = "FFFEFB", "FFFFFF", "000000"
+AZUL, LARANJA, LARANJA_2, ANIL = "3779E3", "F15922", "FF7337", "1800AD"
+C_BARRA, C_AMARELO, C_LILAS, C_ROXO = "4A7FF7", "FFBD59", "AE8DF5", "9761CE"
+C_CIANO, C_AZUL_ESC, C_VERDE_REC = "6CE5E8", "2F5F98", "61C882"
+C_RESC, C_VERDE, C_OURO, C_VERMELHO, C_AZUL_EMENDA = "41B8D5", "4D7966", "DAA501", "FF3131", "0074BC"
+C_GRADE, C_PILULA = "E6E6E6", "FFF1EB"
+
+FMT_VAL = "#,##0.00"
+FMT_MI = '#,##0.00,,"mi";-#,##0.00,,"mi";0'
+FMT_MI1 = '#,##0.0,,"mi";-#,##0.0,,"mi";0'
+FMT_MIL = '#,##0.00,"mil";-#,##0.00,"mil";0'
+FMT_INT = "#,##0"
 
 
 def brl(v):
@@ -797,110 +823,317 @@ def brl(v):
     return ("-" if v < 0 else "") + "R$ " + s
 
 
-def _com_pct(nomes, pcts):
-    return [f"{n} ({p:.0%})" if pd.notna(p) else n for n, p in zip(nomes, pcts)]
+def _br(v):
+    """1154728.59 -> '1.154.728,59'"""
+    return brl(v)[3:] if v >= 0 else "-" + brl(v)[4:]
+
+
+def _escala(maximo):
+    """Escala 'redonda' do eixo de valores, como a do Canva: (máximo, intervalo)."""
+    if not maximo or maximo <= 0:
+        return None, None
+    alvo = maximo / 5
+    pot = 10 ** np.floor(np.log10(alvo))
+    passo = min((1, 2, 5, 10), key=lambda m: abs(np.log10(m * pot) - np.log10(alvo))) * pot
+    return float(np.ceil(maximo / passo - 1e-9) * passo), float(passo)
 
 
 def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.dml.color import RGBColor
-    from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
-    from pptx.enum.text import PP_ALIGN
+    from pptx.enum.chart import XL_CHART_TYPE, XL_MARKER_STYLE
+    from pptx.enum.chart import XL_TICK_LABEL_POSITION, XL_TICK_MARK
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.oxml.ns import qn
     from pptx.util import Inches, Pt
+    from lxml import etree
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     vazio = prs.slide_layouts[6]
     rgb = RGBColor.from_string
+    ESQ, CENTRO, DIR, JUST = PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT, PP_ALIGN.JUSTIFY
+    LIN = XL_CHART_TYPE.LINE_MARKERS
 
-    def texto(slide, x, y, w, h, txt, tam=14, cor=CINZA, negrito=False, alinhar=None):
-        tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        p = tf.paragraphs[0]
-        p.text = txt
-        if alinhar:
-            p.alignment = alinhar
-        p.font.size, p.font.bold = Pt(tam), negrito
-        p.font.color.rgb = rgb(cor)
-        return tb
+    per = pd.Period(res["mes_key"], "M")
+    mes_ext, mes_abr, ano, aa = MESES_EXT[per.month - 1], MESES_ABR[per.month - 1], per.year, str(per.year)[2:]
 
-    def novo(titulo, subtitulo=None):
+    # ---------------- peças básicas ----------------
+    def slide(cor_fundo=FUNDO):
         s = prs.slides.add_slide(vazio)
-        texto(s, 0.5, 0.3, 12.3, 0.9, titulo, 30, LARANJA, True)
-        if subtitulo:
-            texto(s, 0.5, 1.05, 12.3, 0.5, subtitulo, 16, AZUL, True)
+        s.background.fill.solid()
+        s.background.fill.fore_color.rgb = rgb(cor_fundo)
         return s
 
-    def capa(titulo, subtitulo=None, tam=60):
-        s = prs.slides.add_slide(vazio)
-        fundo = s.shapes.add_shape(1, 0, 0, prs.slide_width, prs.slide_height)
-        fundo.fill.solid()
-        fundo.fill.fore_color.rgb = rgb(AZUL)
-        fundo.line.fill.background()
-        texto(s, 0.5, 2.4, 12.3, 1.6, titulo, tam, "FFFFFF", True, PP_ALIGN.CENTER)
-        if subtitulo:
-            texto(s, 0.5, 4.3, 12.3, 0.8, subtitulo, 28, "FFFFFF", True, PP_ALIGN.CENTER)
+    def texto(s, x, y, w, linhas, tam, cor=PRETO, negrito=False, alinhar=ESQ, fonte=FONTE, trk=-5.0,
+              entrelinha=1.08, quebra=True):
+        """Caixa de texto. (x, y) é o canto superior esquerdo da linha no Canva; trk é o espaçamento
+        entre letras em % do tamanho (o Canva usa -5% na maioria dos textos).
+        linhas: texto (\\n separa parágrafos) ou lista de parágrafos; um parágrafo pode ser uma lista
+        de trechos (texto, {"negrito": .., "fonte": .., "tam": .., "cor": .., "trk": ..})."""
+        if isinstance(linhas, str):
+            linhas = linhas.split("\n")
+        h = len(linhas) * tam * entrelinha / 72 + 0.1
+        # o PowerPoint desenha a letra um pouco mais acima que o Canva: compensa aqui
+        tb = s.shapes.add_textbox(Inches(x), Inches(y + 0.074 * tam / 72), Inches(w), Inches(h))
+        tf = tb.text_frame
+        tf.word_wrap = quebra
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.TOP
+        for i, par in enumerate(linhas):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment = alinhar
+            p.line_spacing = Pt(tam * entrelinha)
+            for trecho in ([(par, {})] if isinstance(par, str) else par):
+                t, o = trecho if isinstance(trecho, tuple) else (trecho, {})
+                r = p.add_run()
+                r.text = t
+                f = r.font
+                f.name = o.get("fonte", fonte)
+                tam_r = o.get("tam", tam)
+                f.size = Pt(tam_r)
+                f.bold = o.get("negrito", negrito)
+                f.color.rgb = rgb(o.get("cor", cor))
+                t_trk = o.get("trk", trk)
+                if t_trk:
+                    r._r.get_or_add_rPr().set("spc", str(int(round(t_trk / 100 * tam_r * 100))))
+        return tb
 
-    def barras(slide, x, y, w, h, cats, series, cores, tipo=XL_CHART_TYPE.BAR_CLUSTERED,
-               fmt="#,##0", legenda=False, titulo=None):
-        cats, series = list(cats), {k: list(v) for k, v in series.items()}
-        if tipo == XL_CHART_TYPE.BAR_CLUSTERED:  # o PowerPoint desenha a 1ª categoria embaixo
-            cats = cats[::-1]
-            series = {k: v[::-1] for k, v in series.items()}
-        cd = CategoryChartData()
-        cd.categories = cats
-        for nome, vals in series.items():
-            cd.add_series(nome, [float(v) for v in vals])
-        gf = slide.shapes.add_chart(tipo, Inches(x), Inches(y), Inches(w), Inches(h), cd)
-        ch = gf.chart
-        ch.font.size = Pt(12)
-        ch.has_title = bool(titulo)
-        if titulo:
-            ch.chart_title.text_frame.text = titulo
-            ch.chart_title.text_frame.paragraphs[0].font.size = Pt(14)
-            ch.chart_title.text_frame.paragraphs[0].font.bold = True
-        ch.has_legend = legenda
-        if legenda:
-            ch.legend.position = XL_LEGEND_POSITION.TOP
-            ch.legend.include_in_layout = False
-        plot = ch.plots[0]
-        plot.gap_width = 50
-        plot.has_data_labels = True
-        dl = plot.data_labels
-        dl.number_format, dl.number_format_is_linked = fmt, False
-        dl.font.size = Pt(11)
-        dl.position = XL_LABEL_POSITION.OUTSIDE_END
-        for s, cor in zip(plot.series, cores):
-            s.format.fill.solid()
-            s.format.fill.fore_color.rgb = rgb(cor)
-        va = ch.value_axis
-        va.has_major_gridlines = True
-        va.major_gridlines.format.line.color.rgb = rgb("D9D9D9")
-        va.tick_labels.number_format, va.tick_labels.number_format_is_linked = fmt, False
-        return ch
+    def centro(cx, w):
+        return cx - w / 2
 
-    def pizza(slide, x, y, w, h, cats, vals, cores):
+    def forma(s, tipo, x, y, w, h, cor, ajustes=None):
+        sh = s.shapes.add_shape(tipo, Inches(x), Inches(y), Inches(w), Inches(h))
+        estilo = sh._element.find(qn("p:style"))  # sem sombra/contorno do tema
+        if estilo is not None:
+            sh._element.remove(estilo)
+        sh.fill.solid()
+        sh.fill.fore_color.rgb = rgb(cor)
+        sh.line.fill.background()
+        for i, v in enumerate(ajustes or []):
+            sh.adjustments[i] = v
+        return sh
+
+    def logo(s, x, y, w=2.03, h=1.36):
+        if not os.path.exists(LOGO_FPA):
+            return
+        pic = s.shapes.add_picture(LOGO_FPA, Inches(x), Inches(y), Inches(w), Inches(h))
+        blip = pic._element.find(".//" + qn("a:blip"))  # logo em marca d'água, como no Canva (40%)
+        etree.SubElement(blip, qn("a:alphaModFix")).set("amt", "40000")
+
+    def legenda(s, cx, y, itens, tam, diam):
+        """Legenda com bolinhas, centrada em cx (y = topo do texto no Canva)."""
+        larg = [len(n) * tam * 0.56 / 72 + 0.05 for n, _ in itens]
+        esp = diam * 1.4
+        total = sum(diam + 0.07 + l for l in larg) + esp * (len(itens) - 1)
+        x = cx - total / 2
+        for (nome, cor), l in zip(itens, larg):
+            forma(s, MSO_SHAPE.OVAL, x, y + tam * 0.42 / 72 - diam / 2 + 0.03, diam, diam, cor)
+            texto(s, x + diam + 0.07, y, l + 0.3, nome, tam, trk=0)
+            x += diam + 0.07 + l + esp
+
+    # ---------------- gráficos ----------------
+    # Barras desenhadas com formas (retângulos de ponta arredondada, como no Canva): o gráfico
+    # nativo do PowerPoint não arredonda barras. Cada gráfico vira um grupo de formas.
+    def _txt_eixo(v, fmt):
+        if v == 0:
+            return "0"
+        if fmt == FMT_MI:
+            return _br(v / 1e6) + "mi"
+        if fmt == FMT_MI1:
+            return f"{v / 1e6:.1f}".replace(".", ",") + "mi"
+        if fmt == FMT_MIL:
+            return _br(v / 1e3) + "mil"
+        return _br(v)[:-3]
+
+    def _larg(txt, tam):
+        return len(txt) * tam * 0.56 / 72
+
+    def caixa(alvo, x, y, w, h, partes, tam, alinhar=ESQ, rot=0):
+        """Texto de gráfico centrado na vertical em (y, y + h). partes: [(texto, negrito, cor, tamanho)]."""
+        tb = alvo.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tf = tb.text_frame
+        tf.word_wrap = False
+        tf.auto_size = None
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p = tf.paragraphs[0]
+        p.alignment = alinhar
+        for t, negrito, cor, tamanho in partes:
+            r = p.add_run()
+            r.text = t
+            r.font.name, r.font.bold = FONTE, negrito
+            r.font.size = Pt(tamanho or tam)
+            r.font.color.rgb = rgb(cor)
+        if rot:
+            tb.rotation = rot
+        return tb
+
+    def linha_grade(alvo, x1, y1, x2, y2):
+        ln = alvo.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
+        estilo = ln._element.find(qn("p:style"))
+        if estilo is not None:
+            ln._element.remove(estilo)
+        ln.line.color.rgb = rgb(C_GRADE)
+        ln.line.width = Pt(0.75)
+
+    def barra(alvo, horizontal, x0, y0, comp, esp, cor, raio):
+        """Barra com a ponta arredondada. (x0, y0): canto da base (esquerda/topo na horizontal;
+        esquerda/baixo na vertical)."""
+        if comp <= 0.004:
+            return
+        r = min(raio, esp / 2, comp / 2)
+        if horizontal:  # forma com o topo arredondado girada 90° (o topo vira a ponta direita)
+            cx, cy = x0 + comp / 2, y0 + esp / 2
+            sh = forma(alvo, MSO_SHAPE.ROUND_2_SAME_RECTANGLE, cx - esp / 2, cy - comp / 2, esp, comp, cor,
+                       [r / min(esp, comp), 0.0])
+            sh.rotation = 90
+        else:
+            forma(alvo, MSO_SHAPE.ROUND_2_SAME_RECTANGLE, x0, y0 - comp, esp, comp, cor, [r / min(esp, comp), 0.0])
+
+    def barras(s, x, y, w, h, cats, series, cores, vertical=False, tam=10.7, tam_rot=None, fmt_eixo=FMT_MIL,
+               gap=20, raio=0.08, rotulos="auto", cor_dentro=BRANCO, pcts=None, tam_pct=13.3, cores_pontos=None,
+               eixo_topo=False, rot_cats=0):
+        """Gráfico de barras (horizontal) ou colunas (vertical=True).
+        rotulos: 'auto' (dentro da barra se couber, senão fora), 'fora', 'dentro' ou None; um por série ou um só.
+        cor_dentro: cor do valor dentro da barra (uma por série, ou lista por ponto quando há uma série).
+        pcts: {índice da série: lista de %} mostra o % em negrito depois da barra (Realizado)."""
+        cats = [str(c) for c in cats]
+        nomes = list(series)
+        vals = [[float(v) for v in series[k]] for k in nomes]
+        ns, n = len(vals), len(cats)
+        modos = rotulos if isinstance(rotulos, (list, tuple)) else [rotulos] * ns
+        cores_d = cor_dentro if isinstance(cor_dentro, (list, tuple)) else [cor_dentro] * ns
+        pcts = pcts or {}
+        tr = tam_rot or tam
+        mx, passo = _escala(max([max(v) for v in vals if v] + [0]))
+        mx, passo = (mx, passo) if mx else (1.0, 1.0)
+        ticks = [passo * k for k in range(int(round(mx / passo)) + 1)]
+        g = s.shapes.add_group_shape()
+
+        def rot_txt(i, j, v):
+            p = pcts.get(i)
+            return _br(v) if v else "", (f"{p[j]:.0%}" if p is not None and pd.notna(p[j]) else "")
+
+        if not vertical:
+            lab_w = min(max(_larg(c, tam) for c in cats) + 0.15, w * 0.4)
+            eixo_h = tam * 1.7 / 72
+            pw = w - lab_w - 0.1
+            for i in range(ns):  # deixa espaço para os rótulos de fora da maior barra
+                for j, v in enumerate(vals[i]):
+                    tv, tp = rot_txt(i, j, v)
+                    lw = (_larg(tv, tr) + 0.08 if modos[i] == "fora" else 0) + (_larg(tp, tam_pct) + 0.2 if tp else 0)
+                    if v > 0 and lw:
+                        pw = min(pw, (w - lab_w - lw) / (v / mx))
+            px, py, ph = x + lab_w, y + (eixo_h if eixo_topo else 0), h - eixo_h
+            for tk in ticks:
+                xv = px + tk / mx * pw
+                linha_grade(g, xv, py, xv, py + ph)
+                caixa(g, xv - 0.6, (y if eixo_topo else py + ph + 0.02), 1.2, eixo_h - 0.02,
+                      [(_txt_eixo(tk, fmt_eixo), False, PRETO, None)], tam, CENTRO)
+            banda = ph / n
+            esp = banda / (ns + gap / 100)
+            for j, cat in enumerate(cats):
+                caixa(g, x, py + j * banda, lab_w - 0.1, banda, [(cat, False, PRETO, None)], tam, DIR)
+                for i in range(ns):
+                    v = vals[i][j]
+                    y0 = py + j * banda + (banda - ns * esp) / 2 + i * esp
+                    comp = max(v, 0) / mx * pw
+                    cor = cores_pontos[j] if (cores_pontos and i == 0) else cores[i]
+                    barra(g, True, px, y0, comp, esp, cor, raio)
+                    tv, tp = rot_txt(i, j, v)
+                    fim = px + comp
+                    if tv and modos[i]:
+                        dentro = modos[i] == "dentro" or (modos[i] == "auto" and comp > _larg(tv, tr) + 0.15)
+                        if dentro:
+                            cor_t = cores_d[j] if (ns == 1 and isinstance(cor_dentro, (list, tuple))) else cores_d[i]
+                            caixa(g, fim - 0.06 - _larg(tv, tr) - 0.5, y0, _larg(tv, tr) + 0.5, esp,
+                                  [(tv, False, cor_t, tr)], tr, DIR)
+                        else:
+                            caixa(g, fim + 0.04, y0, _larg(tv, tr) + 0.3, esp, [(tv, False, PRETO, tr)], tr)
+                            fim += 0.04 + _larg(tv, tr)
+                    if tp:
+                        caixa(g, fim + 0.12, y0, _larg(tp, tam_pct) + 0.3, esp, [(tp, True, PRETO, tam_pct)], tam_pct)
+        else:
+            ax_w = max(_larg(_txt_eixo(t, fmt_eixo), tam) for t in ticks) + 0.12
+            if rot_cats:
+                cat_h = max(_larg(c, tam) for c in cats) * 0.72 + 0.15
+            else:
+                cat_h = tam * 1.7 / 72
+            topo_rot = tr * 1.6 / 72
+            px, pw = x + ax_w, w - ax_w
+            py, ph = y + topo_rot, h - topo_rot - cat_h
+            base = py + ph
+            for tk in ticks:
+                yv = base - tk / mx * ph
+                linha_grade(g, px, yv, px + pw, yv)
+                caixa(g, x, yv - 0.15, ax_w - 0.1, 0.3, [(_txt_eixo(tk, fmt_eixo), False, PRETO, None)], tam, DIR)
+            banda = pw / n
+            esp = banda / (ns + gap / 100)
+            for j, cat in enumerate(cats):
+                cxb = px + (j + 0.5) * banda
+                if rot_cats:
+                    bw, bh = _larg(cat, tam) + 0.1, tam * 1.5 / 72
+                    c45 = 0.7071
+                    ccx, ccy = cxb - bw / 2 * c45, base + 0.06 + bw / 2 * c45
+                    caixa(g, ccx - bw / 2, ccy - bh / 2, bw, bh, [(cat, False, PRETO, None)], tam, DIR, rot=rot_cats)
+                else:
+                    caixa(g, cxb - banda / 2 - 0.3, base + 0.02, banda + 0.6, cat_h - 0.02,
+                          [(cat, False, PRETO, None)], tam, CENTRO)
+                for i in range(ns):
+                    v = vals[i][j]
+                    x0 = px + j * banda + (banda - ns * esp) / 2 + i * esp
+                    comp = max(v, 0) / mx * ph
+                    cor = cores_pontos[j] if (cores_pontos and i == 0) else cores[i]
+                    barra(g, False, x0, base, comp, esp, cor, raio)
+                    tv, _ = rot_txt(i, j, v)
+                    if tv and modos[i]:
+                        alt = tr * 1.5 / 72
+                        if modos[i] == "dentro" or (modos[i] == "auto" and comp > alt + 0.15
+                                                     and esp > _larg(tv, tr) + 0.08):
+                            cor_t = cores_d[j] if (ns == 1 and isinstance(cor_dentro, (list, tuple))) else cores_d[i]
+                            caixa(g, x0 - 0.5, base - comp + 0.05, esp + 1.0, alt, [(tv, False, cor_t, tr)], tr, CENTRO)
+                        else:
+                            caixa(g, x0 - 0.5, base - comp - alt - 0.02, esp + 1.0, alt, [(tv, False, PRETO, tr)],
+                                  tr, CENTRO)
+        return g
+
+    def grafico_linha(s, x, y, w, h, cats, series, cores, tam=14.4, fmt_eixo=FMT_MI):
+        """Gráfico de linhas nativo (não tem barras para arredondar)."""
         cd = CategoryChartData()
         cd.categories = list(cats)
-        cd.add_series("Receitas", [float(v) for v in vals])
-        ch = slide.shapes.add_chart(XL_CHART_TYPE.PIE, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
-        ch.font.size = Pt(13)
-        ch.has_title = False
-        ch.has_legend = True
-        ch.legend.position = XL_LEGEND_POSITION.RIGHT
-        ch.legend.include_in_layout = False
-        plot = ch.plots[0]
-        plot.has_data_labels = True
-        plot.data_labels.show_percentage = True
-        plot.data_labels.show_value = False
-        plot.data_labels.number_format, plot.data_labels.number_format_is_linked = "0.0%", False
-        plot.data_labels.font.size = Pt(13)
-        for i, cor in enumerate(cores[:len(cats)]):
-            pt = plot.series[0].points[i]
-            pt.format.fill.solid()
-            pt.format.fill.fore_color.rgb = rgb(cor)
+        for nome, vs in series.items():
+            cd.add_series(nome, [float(v) for v in vs])
+        ch = s.shapes.add_chart(LIN, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
+        ch.font.name, ch.font.size = FONTE, Pt(tam)
+        ch.font.color.rgb = rgb(PRETO)
+        ch.has_title = ch.has_legend = False
+        for sr, cor in zip(ch.plots[0].series, cores):
+            sr.smooth = False
+            sr.format.line.color.rgb = rgb(cor)
+            sr.format.line.width = Pt(2.25)
+            sr.marker.style = XL_MARKER_STYLE.CIRCLE
+            sr.marker.size = 5
+            sr.marker.format.fill.solid()
+            sr.marker.format.fill.fore_color.rgb = rgb(cor)
+            sr.marker.format.line.color.rgb = rgb(cor)
+        va, ca = ch.value_axis, ch.category_axis
+        va.has_major_gridlines = True
+        va.major_gridlines.format.line.color.rgb = rgb(C_GRADE)
+        va.major_gridlines.format.line.width = Pt(0.75)
+        va.format.line.fill.background()
+        va.major_tick_mark = va.minor_tick_mark = XL_TICK_MARK.NONE
+        va.tick_labels.number_format, va.tick_labels.number_format_is_linked = fmt_eixo, False
+        va.minimum_scale = 0
+        mx, passo = _escala(max([max(v) for v in series.values() if len(v)] + [0]))
+        if mx:
+            va.maximum_scale, va.major_unit = mx, passo
+        ca.major_tick_mark = ca.minor_tick_mark = XL_TICK_MARK.NONE
+        ca.format.line.color.rgb = rgb(C_GRADE)
+        ca.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+        return ch
 
     def serie_mensal(indicadores):
         h = res["historico"]
@@ -911,151 +1144,249 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
             series[ind] = [float(sub.get(m, 0.0)) for m in meses]
         return [_rotulo(m) for m in meses], series
 
-    # capa
-    capa("Financeiro", res["mes_extenso"], 80)
+    # ---------------- capas ----------------
+    def secao(linhas, x, y, logo_xy=(11.30, 0.0)):
+        """Capa de seção: faixa azul à esquerda e título laranja. linhas = lista de blocos (y, texto)."""
+        s = slide()
+        forma(s, MSO_SHAPE.RECTANGLE, 0, 0, 3.19, 7.5, AZUL)
+        logo(s, *logo_xy)
+        for yy, bloco in zip(y, linhas):
+            texto(s, x, yy, 13.33 - x, bloco, 70.8, LARANJA, True)
 
-    # receitas FPA próprio (movimentação)
+    def titulo_pot(s, x=0.11, y=0.02, tam=40.0):
+        texto(s, x, y, 6.0, "POT Redenção", tam, LARANJA, True)
+
+    # =============== 1. capa ===============
+    s = slide(AZUL)
+    texto(s, 0.0, 1.43, 13.333, "Financeiro", 146.4, BRANCO, True, CENTRO, trk=-3.1)
+    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 4.26, 5.56, 4.82, 1.43, FUNDO, [0.04])
+    texto(s, 4.26, 5.81, 4.82, res["mes_extenso"], 32, AZUL, True, CENTRO)
+    forma(s, MSO_SHAPE.DONUT, 12.645, -0.24, 1.75, 1.75, FUNDO, [0.238])
+    forma(s, MSO_SHAPE.DONUT, 0.12, 6.755, 1.75, 1.75, FUNDO, [0.238])
+
+    # =============== 2. totalidade das receitas (FPA próprio) ===============
     if res["tem_mov"]:
-        s = novo("FINANCEIRO - TOTALIDADE DAS RECEITAS", f"FPA próprio, {res['mes_extenso']}")
+        s = slide()
+        texto(s, 0.24, 0.25, 10.8, ["FINANCEIRO - TOTALIDADE DAS RECEITAS",
+                                     [(mes_ext, {}), (" - ", {"negrito": False}), (str(ano), {})]],
+              37.3, LARANJA_2, True, trk=-4.4)
+        logo(s, 11.14, 0.19)
         fontes = res["fpa_fontes"]
         if len(fontes):
-            pizza(s, 1.5, 1.6, 10.3, 5.0, fontes.index, fontes.values,
-                  [AZUL, "F4B76A", "FFDD57", "E879C4", "EE7480", ROXO])
-        texto(s, 0.5, 6.75, 12.3, 0.6,
-              f"Receita total: {brl(res['fpa_receita'])}. A divisão entre doação recorrente e pontual "
-              "não consta na movimentação detalhada: complementar manualmente.", 12)
+            barras(s, 0.57, 1.74, 9.15, 4.82, fontes.index, {"Receita": fontes.values}, [C_VERDE_REC],
+                   tam=12.1, fmt_eixo=FMT_INT, gap=12, raio=0.07, rotulos="fora", eixo_topo=True)
+        texto(s, centro(11.59, 3.4), 2.58, 3.4, ["Total de receitas", "no mês", brl(res["fpa_receita"])],
+              26.7, ANIL, True, CENTRO, trk=-4.0)
 
-    capa("Área Financeira", "Projeto POT II")
+    # =============== 3. seção POT ===============
+    secao(["Projeto POT II"], 5.27, [3.06])
 
-    # POT: despesa do mês, projetada x realizada e por área
-    s = novo("POT Redenção", res["mes_extenso"])
+    # =============== 4. POT: despesa do mês ===============
+    s = slide()
+    titulo_pot(s)
+    texto(s, 9.0, 0.05, 4.12, f"{mes_ext}/{aa}", 21.8, AZUL, True, DIR)
     a = res["area"]
-    tem_proj = a["projetado"].notna().any()
+    tem_proj = a["projetado"].notna().any() and pd.notna(res["projetado_total"])
     if tem_proj:
+        legenda(s, 3.48, 2.07, [("Despesa projetada", C_CIANO), ("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
         pct = res["realizado_total"] / res["projetado_total"] if res["projetado_total"] else 0
-        texto(s, 0.5, 1.55, 5.5, 0.5, f"{pct:.0%} da despesa projetada", 20, AZUL, True, PP_ALIGN.CENTER)
-        barras(s, 0.4, 2.1, 5.6, 4.4, ["Despesa projetada", "Despesa realizada"],
-               {"Valor": [res["projetado_total"], res["realizado_total"]]}, [AZUL],
-               XL_CHART_TYPE.COLUMN_CLUSTERED)
-        barras(s, 6.3, 1.6, 6.6, 4.9, _com_pct(a["area"], a["pct_realizado"]),
-               {"Projetado": a["projetado"].fillna(0), "Realizado": a["realizado"]}, [AZUL, "F4B76A"],
-               legenda=True, titulo="Despesa por rubrica")
+        texto(s, centro(3.84, 4.5), 2.33, 4.5, f"{pct:.0%}  despesa projetada", 18.7, AZUL, alinhar=CENTRO)
+        vals = [res["projetado_total"], res["realizado_total"]]
+        barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa projetada", "Despesa realizada"], {"Valor": vals},
+               [C_CIANO], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=11, raio=0.136, rotulos="dentro",
+               cor_dentro=[PRETO, BRANCO], cores_pontos=[C_CIANO, C_AZUL_ESC])
     else:
-        barras(s, 0.4, 1.6, 5.6, 4.9, ["Despesa realizada"], {"Valor": [res["realizado_total"]]},
-               [AZUL], XL_CHART_TYPE.COLUMN_CLUSTERED)
-        barras(s, 6.3, 1.6, 6.6, 4.9, a["area"], {"Realizado": a["realizado"]}, [AZUL],
-               titulo="Despesa por rubrica")
-    texto(s, 0.5, 6.7, 12.3, 0.6,
-          f"Despesa realizada: {brl(res['realizado_total'])}."
-          + (f" Despesa projetada: {brl(res['projetado_total'])}." if tem_proj else " Projetado não informado."), 12)
+        legenda(s, 3.48, 2.07, [("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
+        barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa realizada"], {"Valor": [res["realizado_total"]]},
+               [C_AZUL_ESC], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=60, raio=0.136, rotulos="dentro")
+    texto(s, centro(9.99, 5.0), 1.08, 5.0, "Despesa por rúbrica", 20, PRETO, True, CENTRO)
+    nomes = ["Departamento Pessoal" if n == "Pessoal" else n for n in a["area"]]
+    barras(s, 6.89, 1.81, 6.44, 5.41, nomes, {"Realizado": a["realizado"]}, [C_BARRA], tam=10.7,
+           fmt_eixo=FMT_MI, gap=19, raio=0.107, rotulos="fora")
 
     if res["tem_orc"]:
-        n = res["n_mes_aditivo"]
-        sub = f"{n}º mês do aditivo" if n else res["mes_extenso"]
-        falta = res["meses_sem_dados"]
-        nota_falta = (f" Atenção: sem dados de {', '.join(_rotulo(m) for m in falta)}." if falta else "")
+        n, tot = res["n_mes_aditivo"], len(res["meses_aditivo"])
+        qual = ("último mês" if n == tot else "penúltimo mês" if n == tot - 1 else f"{n}º mês") if n else mes_ext
+        janela = res["meses_aditivo"]
 
-        # projetado x realizado acumulado
-        s = novo("POT Redenção", f"Projetado x Realizado acumulado - {sub}")
+        # =============== 5. projetado x realizado acumulado ===============
+        s = slide()
+        titulo_pot(s, 0.21, 0.16, 24)
+        logo(s, 11.14, 0.19)
+        texto(s, centro(5.88, 9.0), 0.98, 9.0, f"Projetado X Realizado - {qual} do aditivo {ADITIVO}", 20.1,
+              alinhar=CENTRO, trk=0)
+        legenda(s, 5.88, 1.59, [("Projetado", C_BARRA), ("Realizado", C_AMARELO)], 13.4, 0.19)
         ac = res["acumulado"]
-        barras(s, 0.4, 1.6, 12.5, 5.0, _com_pct(ac["area"], ac["pct_realizado"]),
-               {"Projetado": ac["projetado"], "Realizado": ac["realizado"]}, [AZUL, "F4B76A"], legenda=True)
-        texto(s, 0.5, 6.7, 12.3, 0.6,
-              f"Projetado: orçamento total do aditivo ({brl(float(ac['projetado'].sum()))}). "
-              f"Realizado de {res['periodo_acum']}: {brl(float(ac['realizado'].sum()))}.{nota_falta}", 12)
+        nomes = ["Despesa de pessoal" if n_ == "Pessoal" else n_ for n_ in ac["area"]]
+        barras(s, 0.21, 1.95, 11.4, 5.28, nomes, {"Projetado": ac["projetado"], "Realizado": ac["realizado"]},
+               [C_BARRA, C_AMARELO], tam=13.4, fmt_eixo=FMT_MI, gap=40, raio=0.05, cor_dentro=[BRANCO, PRETO],
+               pcts={1: list(ac["pct_realizado"])})
 
-        # acompanhamento mensal
-        s = novo("POT Redenção", f"Acompanhamento mensal - aditivo ({res['periodo_acum']})")
+        # =============== 6. acompanhamento mensal ===============
+        s = slide()
+        titulo_pot(s, 0.0, -0.06)
+        if janela:
+            p0 = pd.Period(janela[0], "M")
+            inicio = f"{MESES_EXT[p0.month - 1].lower()} /{str(p0.year)[2:]}"
+            if ADITIVO_DIA_INICIO and ADITIVO_DIA_INICIO > 1:
+                inicio = "2º quinzena de " + inicio
+            periodo = f"{inicio} à {_rotulo(janela[-1])}"
+        else:
+            periodo = res["periodo_acum"]
+        texto(s, 0.2, 0.91, 12.93, f"Acompanhamento mensal - aditivo {ADITIVO} ({periodo})", 22.7, PRETO, True,
+              CENTRO, trk=-2.8)
+        legenda(s, 6.67, 2.10, [("Despesa do mês", C_VERMELHO), ("Saldo no mês", AZUL)], 14.4, 0.20)
         me = res["mensal"]
         if len(me):
-            barras(s, 0.4, 1.6, 12.5, 5.0, [_rotulo(m) for m in me["mes"]],
-                   {"Despesa do mês": me["despesa"], "Saldo no mês": me["saldo"]}, [AZUL, "F4B76A"],
-                   XL_CHART_TYPE.COLUMN_CLUSTERED, fmt='#,##0.00,,"mi"', legenda=True)
-        texto(s, 0.5, 6.7, 12.3, 0.6,
-              "Saldo = orçamento total do aditivo menos a despesa acumulada até o mês." + nota_falta, 12)
+            rot = [_rotulo(m) for m in me["mes"]]
+            if ADITIVO_DIA_INICIO and janela and me["mes"].iloc[0] == janela[0]:
+                rot[0] = f"{ADITIVO_DIA_INICIO} {rot[0]}"
+            grafico_linha(s, 0.41, 2.45, 12.52, 4.04, rot,
+                          {"Despesa do mês": me["despesa"], "Saldo no mês": me["saldo"]}, [C_VERMELHO, AZUL])
 
-        # insumos projetado x realizado
-        s = novo("POT Redenção", f"Comparativo dos insumos - Projetado x Realizado - {sub}")
-        ins = res["insumos"]
-        barras(s, 0.4, 1.6, 12.5, 5.0, _com_pct(ins["insumo"], ins["pct_realizado"]),
-               {"Projetado": ins["projetado"], "Realizado": ins["realizado"]}, [AZUL, "F4B76A"], legenda=True)
-        texto(s, 0.5, 6.7, 12.3, 0.6, "OBS: (editar)" + nota_falta, 12)
+        # =============== 7. insumos projetado x realizado ===============
+        s = slide()
+        titulo_pot(s, 0.21, 0.16, 24)
+        logo(s, 11.14, 0.19)
+        texto(s, centro(5.0, 8.4), 0.81, 8.4,
+              f"Comparativo do insumos - Projetado x Realizado - {qual} do aditivo {ADITIVO}", 16.1, PRETO, True,
+              CENTRO, trk=0, entrelinha=1.39)
+        legenda(s, 4.96, 1.61, [("Projetado", C_BARRA), ("Realizado", C_LILAS)], 10.7, 0.15)
+        ins = res["insumos"].copy()
+        ins["_o"] = [ORDEM_INSUMOS.index(i) if i in ORDEM_INSUMOS else 99 for i in ins["insumo"]]
+        ins = ins.sort_values("_o", kind="stable")
+        barras(s, 0.49, 1.85, 9.05, 4.28, ins["insumo"],
+               {"Projetado": ins["projetado"], "Realizado": ins["realizado"]}, [C_BARRA, C_LILAS],
+               tam=10.7, tam_rot=9.3, fmt_eixo=FMT_MIL, gap=45, raio=1.0, pcts={1: list(ins["pct_realizado"])})
+        texto(s, 0.65, 6.23, 12.48, [[("OBS:", {"negrito": True}), (" (editar)", {})]], 18, alinhar=CENTRO, trk=0)
 
-    # custo por CF e por curso
-    s = novo("POT Redenção", f"Custo por CF e gasto por curso, {res['mes_extenso']}")
+    # =============== 8. custo por CF e gasto por curso ===============
+    s = slide()
+    titulo_pot(s, 0.0, -0.06)
+    logo(s, 11.82, -0.05, 1.35, 0.90)
+    texto(s, centro(3.46, 3.0), 0.86, 3.0, "Custo por CF", 14, PRETO, True, CENTRO, trk=0)
     cf = tabela_cf(res, somar_geral_em_glicerio)
-    barras(s, 0.4, 1.6, 6.4, 5.0, cf["cf"], {"Custo": cf["valor"]}, [LARANJA], titulo="Custo por CF")
+    barras(s, 0.0, 1.12, 6.94, 5.98, cf["cf"], {"Custo": cf["valor"]}, [LARANJA_2], tam=9.3, fmt_eixo=FMT_MIL,
+           gap=20, raio=0.08, rotulos="fora")
+    texto(s, 7.94, 1.04, 5.3, "Nota: Dados abaixo por regime de caixa", 13.3, PRETO, True)
+    texto(s, centro(9.67, 3.0), 1.55, 3.0, "Gasto por curso", 11.6, alinhar=CENTRO, trk=0)
     cu = res["curso"]
-    barras(s, 6.9, 1.6, 6.0, 4.2, cu["curso"], {"Gasto": cu["valor"]}, [AZUL],
-           titulo="Gasto por curso (insumos)")
-    nota_geral = (f" CF '1 - GERAL' ({brl(res['cf_geral'])}) somado em Glicério."
-                  if somar_geral_em_glicerio and res["cf_geral"] else "")
-    texto(s, 6.9, 5.85, 6.0, 1.2,
-          "Comentário: (editar) Custo por CF sem provisões (3.x)." + nota_geral, 12)
+    barras(s, 7.09, 1.8, 5.18, 4.66, cu["curso"], {"Gasto": cu["valor"]}, [C_BARRA], tam=7.7,
+           fmt_eixo=FMT_MIL, gap=20, raio=0.07)
+    texto(s, 7.08, 6.58, 0.3, "•", 14.4)
+    texto(s, 7.32, 6.58, 5.98, "(editar)", 14.4, alinhar=JUST)
 
-    # rescisões
-    s = novo("POT Redenção", f"Rescisões, {res['mes_extenso']}")
+    # =============== 9. rescisões ===============
+    s = slide()
+    texto(s, 0.23, 0.21, 6.0, "POT Redenção", 37.3, LARANJA, True)
+    texto(s, 0.23, 0.81, 6.0, f"{mes_abr}/ {ano}", 28, LARANJA)
+    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 0.25, 1.70, 3.50, 0.62, C_PILULA, [0.2])
+    ini, _, fim = res["periodo_acum"].partition(" a ")
+    per_resc = f"{ini[:3].lower()}./{ini[4:]} a {fim[:3].lower()}/{fim[4:]}" if fim else res["periodo_acum"]
+    texto(s, 0.1, 1.75, 3.8, f"Gastos com rescisões ({per_resc})", 13.0, LARANJA_2, alinhar=CENTRO)
+    texto(s, 0.1, 1.94, 3.8, brl(res["rescisoes_acum"]), 17.2, LARANJA_2, True, CENTRO)
+    texto(s, 3.80, 2.11, 3.9, "OBS: Dados por regime de caixa", 13.3, PRETO, True)
+    texto(s, centro(3.83, 5.0), 2.94, 5.0, "Rescisões - Série histórica", 16, PRETO, True, CENTRO, trk=0)
     rot, ser = serie_mensal(["POT II - rescisões"])
-    barras(s, 0.4, 1.6, 7.2, 4.9, rot, ser, ["40B6D6"], XL_CHART_TYPE.COLUMN_CLUSTERED,
-           titulo="Rescisões, série histórica")
-    barras(s, 7.8, 1.6, 5.1, 4.9, ["Demais gastos com RH", "Rescisões"],
-           {"Valor": [res["demais_rh"], res["rescisoes"]]}, [ROXO],
-           titulo=f"Proporção de gastos, {res['mes_label']}")
-    texto(s, 0.5, 6.7, 12.3, 0.6,
-          f"Rescisões do mês: {brl(res['rescisoes'])}. Gastos com rescisões ({res['periodo_acum']}): "
-          f"{brl(res['rescisoes_acum'])}.", 12)
+    if rot:
+        barras(s, 0.0, 3.25, 7.96, 4.2, rot, ser, [C_RESC], vertical=True, tam=10.7, tam_rot=6.7, fmt_eixo=FMT_MIL,
+               gap=10, raio=0.041, rotulos="fora", rot_cats=-45)
+    texto(s, centro(10.5, 5.0), 1.32, 5.0, f"Proporção de gastos - {mes_ext} {aa}", 16, PRETO, True, CENTRO, trk=0)
+    barras(s, 7.96, 1.62, 5.11, 5.21, ["Demais gastos com RH", "Rescisões"],
+           {"Valor": [res["demais_rh"], res["rescisoes"]]}, [C_ROXO], tam=10.7, fmt_eixo=FMT_MI1, gap=11, raio=0.127)
 
     if res["tem_mov"]:
-        capa("Área Financeira", "Receitas e despesas próprias")
-        s = novo("FPA PRÓPRIO", res["mes_extenso"])
-        rot, ser = serie_mensal(["FPA próprio - receita", "FPA próprio - despesa"])
-        barras(s, 0.4, 1.6, 8.6, 4.9, rot, {"Receita": ser["FPA próprio - receita"],
-                                            "Despesas": ser["FPA próprio - despesa"]},
-               [VERDE, "D9A400"], XL_CHART_TYPE.COLUMN_CLUSTERED, legenda=True,
-               titulo="Série histórica de receitas")
-        texto(s, 9.4, 2.2, 3.6, 0.5, "Receita no mês", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 2.7, 3.6, 0.6, brl(res["fpa_receita"]), 22, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 3.8, 3.6, 0.5, "Despesa no mês", 18, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 4.3, 3.6, 0.6, brl(res["fpa_despesa"]), 22, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6,
-              "Receitas: aluguéis e doações. Despesas: gastos administrativos da fundação que não são "
-              "financiados por projetos.", 12)
+        # =============== 10. seção receitas e despesas próprias ===============
+        secao([["RECEITAS E DESPESAS", "PRÓPRIAS"]], 3.43, [2.65], (11.14, 0.19))
 
-        capa("Área Financeira", "CF Geraldo Spínola - Quebrada Digital")
-        s = novo("FINANCEIRO - QUEBRADA DIGITAL - CF Geraldo Spínola", res["mes_extenso"])
+        # =============== 11. FPA próprio ===============
+        s = slide()
+        texto(s, 0.12, 0.61, 6.0, ["FPA PRÓPRIO", f"{mes_ext}/{ano}"], 37.3, AZUL, True)
+        for xg, cor, valor, nome in ((8.77, AZUL, res["fpa_receita"], "Receita"),
+                                     (10.95, LARANJA_2, res["fpa_despesa"], "Despesa")):
+            forma(s, MSO_SHAPE.BLOCK_ARC, xg, 0.23, 2.12, 2.12, cor, [108.0, 0.0, 0.146])
+            texto(s, xg, 0.80, 2.12, _br(valor), 15.3, PRETO, True, CENTRO)
+            texto(s, xg - 0.2, 1.23, 2.52, [nome, mes_ext], 17.8, alinhar=CENTRO)
+        texto(s, centro(6.29, 5.0), 2.13, 5.0, "Série histórica de receitas", 14.8, PRETO, True, CENTRO, trk=0)
+        legenda(s, 6.25, 2.57, [("Receita", C_VERDE), ("Despesas", C_OURO)], 9.9, 0.14)
+        rot, ser = serie_mensal(["FPA próprio - receita", "FPA próprio - despesa"])
+        if rot:
+            barras(s, 0.0, 2.8, 12.6, 4.1, rot, {"Receita": ser["FPA próprio - receita"],
+                                                "Despesas": ser["FPA próprio - despesa"]},
+                   [C_VERDE, C_OURO], vertical=True, tam=9.9, tam_rot=7.1, fmt_eixo=FMT_MIL, gap=27, raio=0.041,
+                   rotulos="fora")
+        texto(s, centro(5.77, 11.0), 6.87, 11.0,
+              [[("Receitas:", {"negrito": True}),
+                (" referem-se aos valores recebidos mensalmente provenientes de aluguéis e doações.",
+                 {"fonte": FONTE_LIGHT, "trk": 0})],
+               [("Despesas:", {"negrito": True}),
+                (" corresponde aos gastos administrativos da fundação que não são financiados por projetos.",
+                 {"fonte": FONTE_LIGHT, "trk": 0})]], 13.3, alinhar=CENTRO, entrelinha=1.14)
+
+        # =============== 12. seção Quebrada Digital ===============
+        secao(["CF Geraldo Spínola", "Quebrada Digital"], 3.87, [1.71, 3.85])
+
+        # =============== 13. Quebrada Digital ===============
+        s = slide()
+        texto(s, 0.23, 0.27, 13.1, f"FINANCEIRO - QUEBRADA DIGITAL - CF Geraldo Spinola - {mes_ext}/{ano}", 27,
+              LARANJA, True)
+        texto(s, centro(4.1, 4.0), 1.59, 4.0, f"Gastos {mes_abr.lower()}_{ano}", 12.1, PRETO, True, CENTRO, trk=0)
         qd = res["qd"]
-        barras(s, 0.4, 1.6, 8.6, 4.9, qd.index, {"Gastos": qd.values}, [AZUL],
-               titulo=f"Gastos {res['mes_label']}")
-        texto(s, 9.4, 2.4, 3.6, 0.5, "Receita destinada ao CF", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 2.9, 3.6, 0.6, brl(res["qd_receita"]), 22, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 3.9, 3.6, 0.5, "Despesa total", 18, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 4.4, 3.6, 0.6, brl(float(qd.sum())), 22, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6, "Obs.: (editar) explicar gastos fora do padrão do mês.", 12)
+        qd_graf = qd[qd != 0]  # como no slide de setembro: só as categorias com gasto
+        if len(qd_graf):
+            barras(s, 0.0, 1.85, 8.22, 4.11, qd_graf.index, {"Gastos": qd_graf.values}, [AZUL], tam=8.1,
+                   fmt_eixo=FMT_MIL, gap=11, raio=0.093)
+        desp_qd = float(qd.sum())
+        for yb, valor, nome in ((2.26, desp_qd, "Despesa Total"), (4.22, res["qd_receita"], "Receita Total")):
+            forma(s, MSO_SHAPE.OVAL, 9.67, yb, 2.68, 1.29, LARANJA_2)
+            texto(s, 9.41, yb + 0.25, 3.2, [brl(valor), nome], 22.7, BRANCO, True, CENTRO)
+        if desp_qd > res["qd_receita"]:
+            texto(s, 9.01, 5.69, 4.3, ["*A diferença da receita para despesa,", "é pago pelo fundo da FPA - Alugueis"],
+                  15.3, PRETO, True)
+        texto(s, 0.10, 6.54, 13.0, [[("Receita:", {"negrito": True}),
+                                    (" Refere-se ao recebimento da arrecadação do NFP.", {})]], 15)
+        texto(s, 0.10, 6.98, 11.0, [[("Despesa", {"negrito": True}), (": (editar)", {})]], 15, alinhar=JUST)
 
     if res["tem_emenda"]:
-        capa("Área Financeira", "Projeto Emenda Parlamentar")
-        s = novo("FINANCEIRO - EMENDA PARLAMENTAR", res["mes_extenso"])
+        # =============== 14. seção Emenda ===============
+        linhas = (["Projeto Emenda", "Parlamentar -", EMENDA_NOME] if EMENDA_NOME
+                  else ["Projeto Emenda", "Parlamentar"])
+        secao([linhas], 3.87, [1.71])
+
+        # =============== 15. Emenda parlamentar ===============
+        s = slide()
+        texto(s, 0.13, 0.05, 7.5, ["FINANCEIRO - EMENDA PARLAMENTAR -",
+                                   [(mes_ext, {}), ("/", {"negrito": False}), (str(ano), {})]],
+              27, LARANJA, True)
+        meses_em = sorted(set(res.get("emenda_meses") or []))
+        if meses_em:
+            n_exec = (per - pd.Period(meses_em[0], "M")).n + 1
+            texto(s, 5.39, 0.51, 4.5, f"{n_exec}º mês de execução", 23.3, PRETO, True, trk=-3.8)
         tab = res["emenda_tab"]
         if tab is not None and len(tab):
-            barras(s, 0.4, 1.6, 8.6, 4.9, _com_pct(tab["rubrica"], tab["pct_realizado"]),
-                   {"Previsto": tab["previsto"], "Realizado": tab["realizado"]}, [AZUL, ROXO], legenda=True,
-                   titulo="Emenda parlamentar - Previsto x Realizado")
-            texto(s, 9.4, 1.9, 3.6, 0.5, "Aporte do projeto", 18, AZUL, True, PP_ALIGN.CENTER)
-            texto(s, 9.4, 2.4, 3.6, 0.6, brl(res["emenda_aporte"]), 22, AZUL, True, PP_ALIGN.CENTER)
-            texto(s, 9.4, 3.3, 3.6, 0.5, "Realizado", 18, ROXO, True, PP_ALIGN.CENTER)
-            texto(s, 9.4, 3.8, 3.6, 0.6, brl(res["emenda_realizado"]), 22, ROXO, True, PP_ALIGN.CENTER)
-            me = res["emenda_meses"]
-            periodo = (f"Realizado acumulado de {len(me)} mês(es) com dados ({_rotulo(me[0])} a {_rotulo(me[-1])})."
-                       if me else "Sem despesas da Emenda nos arquivos.")
+            for xb, cor, valor, nome in ((3.65, C_AZUL_EMENDA, res["emenda_aporte"], "APORTE DO PROJETO"),
+                                         (7.51, C_ROXO, res["emenda_realizado"], "REALIZADO")):
+                forma(s, MSO_SHAPE.OVAL, xb, 1.08, 2.53, 1.01, cor)
+                texto(s, xb - 0.2, 1.30, 2.93, [[(brl(valor), {"negrito": True})], nome], 16, BRANCO,
+                      alinhar=CENTRO)
+            if res["emenda_aporte"]:
+                texto(s, centro(6.69, 1.4), 1.39, 1.4, f"{res['emenda_realizado'] / res['emenda_aporte']:.0%}",
+                      19.6, PRETO, True, CENTRO)
+            texto(s, centro(5.99, 4.0), 2.18, 4.0, "Emenda Parlamentar", 10.7, PRETO, True, CENTRO, trk=0)
+            legenda(s, 5.99, 2.52, [("Previsto", AZUL), ("Realizado", C_ROXO)], 7.1, 0.08)
+            barras(s, 2.36, 2.68, 7.28, 3.63, tab["rubrica"],
+                   {"Previsto": tab["previsto"], "Realizado": tab["realizado"]}, [AZUL, C_ROXO], tam=7.1,
+                   fmt_eixo=FMT_MIL, gap=22, raio=0.04, pcts={1: list(tab["pct_realizado"])})
         else:
             em = res["emenda"]
             if len(em):
-                barras(s, 0.4, 1.6, 8.6, 4.9, em.index, {"Realizado": em.values}, [ROXO],
-                       titulo="Emenda parlamentar, despesas do mês")
-            periodo = "Previsto não informado: envie o Orçamento da Emenda."
-        texto(s, 9.4, 4.7, 3.6, 0.5, "Bolsas pagas no mês", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 5.2, 3.6, 0.6, str(res["emenda_bolsas"]), 28, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6, periodo, 12)
+                texto(s, centro(5.99, 4.0), 2.18, 4.0, "Emenda Parlamentar", 10.7, PRETO, True, CENTRO, trk=0)
+                legenda(s, 5.99, 2.52, [("Realizado", C_ROXO)], 7.1, 0.08)
+                barras(s, 2.36, 2.68, 7.28, 3.63, em.index, {"Realizado": em.values}, [C_ROXO], tam=7.1,
+                       fmt_eixo=FMT_MIL, gap=22, raio=0.04)
+        if res["emenda_bolsas"]:
+            texto(s, 2.4, 6.8, 9.0, f"NOTA: Neste mês de {mes_ext.lower()}, houve o pagamento de "
+                                    f"{res['emenda_bolsas']} bolsas para os alunos.", 12, PRETO, True)
 
     buf = io.BytesIO()
     prs.save(buf)
