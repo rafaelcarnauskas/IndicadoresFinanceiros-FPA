@@ -165,15 +165,26 @@ def _rotulo(mes_key: str) -> str:
     return f"{MESES_ABR[int(mes_key[5:7]) - 1]}/{mes_key[2:4]}"
 
 
+def _arquivo_invalido(nome):
+    return ValueError(f"Não consegui abrir {nome}: o arquivo está vazio, corrompido ou não é uma planilha "
+                      "Excel (.xls ou .xlsx). Confira se ele abre no Excel e envie de novo.")
+
+
 def _ler_linhas(conteudo: bytes, nome_arquivo: str):
     """Linhas da primeira aba do .xls/.xlsx e o datemode (para datas em número do Excel)."""
-    if nome_arquivo.lower().endswith(".xls"):
-        wb = xlrd.open_workbook(file_contents=conteudo, ignore_workbook_corruption=True)
-        sh = wb.sheet_by_index(0)
-        return [sh.row_values(i) for i in range(sh.nrows)], wb.datemode
-    import openpyxl
-    wb = openpyxl.load_workbook(io.BytesIO(conteudo), read_only=True, data_only=True)
-    return [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)], 0
+    if not conteudo:
+        raise _arquivo_invalido(nome_arquivo)
+    try:
+        if nome_arquivo.lower().endswith(".xls"):
+            # o .xls do OngSys vem "corrompido" para o xlrd: abre no modo tolerante
+            wb = xlrd.open_workbook(file_contents=conteudo, ignore_workbook_corruption=True)
+            sh = wb.sheet_by_index(0)
+            return [sh.row_values(i) for i in range(sh.nrows)], wb.datemode
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(conteudo), read_only=True, data_only=True)
+        return [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)], 0
+    except Exception as e:
+        raise _arquivo_invalido(nome_arquivo) from e
 
 
 def _tabela(linhas, colunas: dict, descricao: str, opcionais=None) -> pd.DataFrame:
@@ -219,13 +230,17 @@ def _atribuir_mes(df: pd.DataFrame, nome: str) -> pd.DataFrame:
 
 
 def _juntar(partes, descricao):
-    """Junta vários arquivos e impede que dois arquivos tragam o mesmo mês (contaria em dobro).
-    O mesmo lançamento pode aparecer em meses diferentes (parcelas)."""
+    """Junta vários arquivos e impede que dois arquivos (ou o mesmo arquivo enviado duas vezes)
+    tragam o mesmo mês, o que contaria em dobro. Dentro de um arquivo, cada mês aparece uma vez;
+    o mesmo lançamento pode aparecer em meses diferentes (parcelas)."""
     vistos = {}
     for p in partes:
         nome = p["arquivo"].iloc[0]
         for m in p["mes"].unique():
-            if m in vistos and vistos[m] != nome:
+            if m in vistos:
+                if vistos[m] == nome:
+                    raise ValueError(f"O arquivo {nome} foi enviado duas vezes ({descricao}). "
+                                     "Tire uma das cópias.")
                 raise ValueError(f"Dois arquivos de {descricao} trazem {_rotulo(m)}: {vistos[m]} e {nome}. "
                                  "Envie cada mês uma vez só.")
             vistos[m] = nome
@@ -250,13 +265,27 @@ def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
     Usa as colunas Rubrica e Grupo, e Projeto se existir (descrição é ignorada). Linhas sem
     código de rubrica válido (ex.: títulos de seção) ou sem grupo são ignoradas.
     """
+    def texto(v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        if isinstance(v, float) and v.is_integer():
+            return str(int(v))
+        return str(v)
+
     def abrir(header):
-        if nome.lower().endswith(".xls"):  # .xls do OngSys vem "corrompido" para o xlrd: abre tolerante
-            wb = xlrd.open_workbook(file_contents=conteudo, ignore_workbook_corruption=True)
-            return pd.read_excel(wb, dtype=str, header=header, engine="xlrd")
-        if nome.lower().endswith(".xlsx"):
-            return pd.read_excel(io.BytesIO(conteudo), dtype=str, header=header)
-        return pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python", dtype=str, header=header)
+        if nome.lower().endswith((".xls", ".xlsx")):
+            linhas = [[texto(c) for c in l] for l in _ler_linhas(conteudo, nome)[0]]
+            larg = max((len(l) for l in linhas), default=0)
+            linhas = [l + [None] * (larg - len(l)) for l in linhas]
+            if header is None:
+                return pd.DataFrame(linhas)
+            cab = [c if c is not None else f"col{i}" for i, c in enumerate(linhas[0])] if linhas else []
+            return pd.DataFrame(linhas[1:], columns=cab)
+        try:
+            return pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python", dtype=str, header=header)
+        except Exception as e:
+            raise ValueError(f"Não consegui ler {nome}: envie a planilha de mapeamento em .xlsx, .xls ou "
+                             ".csv.") from e
 
     d = abrir(0)
     norm_cols = {_norm(c): c for c in d.columns}
@@ -289,6 +318,13 @@ def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
     if not mapa:
         raise ValueError(f"Não encontrei nenhuma rubrica válida na planilha de mapeamento {nome}. "
                          "Confira as colunas Rubrica e Grupo.")
+    # uma Estrutura de verdade põe quase todas as rubricas nas 6 áreas, em "-" ou em "Pagto provisão";
+    # um relatório, movimentação ou orçamento enviado aqui por engano fica perto de 0%
+    conhecidos = set(AREAS) | {"-", "Pagto provisão"}
+    if sum(g in conhecidos for g in mapa.values()) < 0.5 * len(mapa):
+        raise ValueError(f"{nome} não parece ser uma planilha de mapeamento de rubricas: quase nenhum grupo é "
+                         f"uma das 6 áreas ({', '.join(AREAS)}), '-' ou 'Pagto provisão'. "
+                         "Confira se enviou a Estrutura no campo certo.")
     return mapa
 
 
@@ -330,6 +366,9 @@ def ler_relatorio_financeiro(conteudo: bytes, nome_arquivo: str, mapa: dict):
     herdado = cod.where(~sem_cod).groupby([df["lanc"], df["cf"]]).transform("first")
     df["cod"] = cod.where(~sem_cod, herdado.fillna(""))
     info["herdadas"] = int((sem_cod & df["cod"].ne("")).sum())
+    sem_nome = df["rubrica"].eq("")
+    nome_herdado = df["rubrica"].where(~sem_nome).groupby([df["lanc"], df["cf"]]).transform("first")
+    df["rubrica"] = df["rubrica"].where(~sem_nome, nome_herdado.fillna(""))
     df["proj"] = df["num_projeto"].map(_proj)
     df.loc[df["proj"] == "", "proj"] = df.loc[df["proj"] == "", "projeto"].map(_proj)
     df["cf_num"] = df["cf"].str.split(" - ", n=1).str[0].str.strip()
@@ -803,6 +842,7 @@ LOGO_FPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_fpa.pn
 ADITIVO = "8/9"            # nome do aditivo nos títulos do POT
 ADITIVO_DIA_INICIO = 15    # o aditivo começou no dia 15 do 1º mês (None se começou no dia 1)
 EMENDA_NOME = "Janaina"    # aparece na capa da seção da Emenda ("" para não mostrar)
+EMENDA_INICIO = "2026-01"  # 1º mês de execução da Emenda (set/26 = 9º mês); "" = 1º mês com dados
 # ordem dos insumos no comparativo projetado x realizado
 ORDEM_INSUMOS = ["Gastronomia", "Manut. e reparo", "Economia criativa", "Jardinagem", "Hig. e limpeza",
                  "Corte e costura", "Lavanderia", "Cabeleireiro", "EPI"]
@@ -1404,7 +1444,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
               27, LARANJA, True)
         meses_em = sorted(set(res.get("emenda_meses") or []))
         if meses_em:
-            n_exec = (per - pd.Period(meses_em[0], "M")).n + 1
+            n_exec = (per - pd.Period(EMENDA_INICIO or meses_em[0], "M")).n + 1
             texto(s, 5.39, 0.51, 4.5, f"{n_exec}º mês de execução", 23.3, PRETO, True, trk=-3.8)
         tab = res["emenda_tab"]
         if tab is not None and len(tab):
@@ -1537,7 +1577,10 @@ def interface():
     if senha:
         digitada = st.sidebar.text_input("Senha", type="password")
         if digitada != senha:
-            st.info("Digite a senha na barra lateral para continuar.")
+            if digitada:
+                st.error("Senha incorreta.")
+            else:
+                st.info("Digite a senha na barra lateral para continuar.")
             rodape()
             st.stop()
 
@@ -1589,19 +1632,35 @@ def interface():
         st.stop()
 
     # ---------------- processamento ----------------
+    import hashlib
     par = lambda arqs: [(a.getvalue(), a.name) for a in arqs]
+    # o resultado fica guardado só nesta sessão: trocar slides ou baixar não reprocessa os arquivos
+    h = hashlib.sha256(str(geral).encode())
+    for a in [*fin_arqs, *mapa_arqs, *(mov_arqs or []), *(mapa_orc_arqs or []), orc_arq, orc_em_arq, hist_arq]:
+        h.update(b"|" + (a.name.encode() + b":" + a.getvalue() if a is not None else b"-"))
+    chave = h.hexdigest()
     try:
-        with st.spinner("Processando os arquivos…"):
-            mapa = ler_mapas(par(mapa_arqs))
-            fin, info = ler_relatorios(par(fin_arqs), mapa)
-            mov = ler_movimentacoes(par(mov_arqs or []), mapa)
-            orc = ler_orcamento(orc_arq.getvalue(), orc_arq.name) if orc_arq else None
-            orc_em = ler_orcamento(orc_em_arq.getvalue(), orc_em_arq.name) if orc_em_arq else None
-            hist = ler_historico(hist_arq.getvalue()) if hist_arq else None
-            mapa_orc = ler_mapas(par(mapa_orc_arqs)) if mapa_orc_arqs else None
-            res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
-            xlsx = gerar_xlsx(res, geral)
-            pptx = gerar_pptx(res, geral, slides_escolhidos) if slides_escolhidos else None
+        if st.session_state.get("_proc", (None,))[0] != chave:
+            st.session_state.pop("_proc", None)
+            with st.spinner("Processando os arquivos…"):
+                mapa = ler_mapas(par(mapa_arqs))
+                fin, info = ler_relatorios(par(fin_arqs), mapa)
+                mov = ler_movimentacoes(par(mov_arqs or []), mapa)
+                orc = ler_orcamento(orc_arq.getvalue(), orc_arq.name) if orc_arq else None
+                orc_em = ler_orcamento(orc_em_arq.getvalue(), orc_em_arq.name) if orc_em_arq else None
+                hist = ler_historico(hist_arq.getvalue()) if hist_arq else None
+                mapa_orc = ler_mapas(par(mapa_orc_arqs)) if mapa_orc_arqs else None
+                res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
+                st.session_state["_proc"] = (chave, res, gerar_xlsx(res, geral), len(mapa),
+                                             sorted(fin["mes"].unique()))
+        _, res, xlsx, n_mapa, meses_rel = st.session_state["_proc"]
+        pptx = None
+        if slides_escolhidos:
+            sel = tuple(slides_escolhidos)
+            if st.session_state.get("_deck", (None, None))[:2] != (chave, sel):
+                with st.spinner("Montando os slides…"):
+                    st.session_state["_deck"] = (chave, sel, gerar_pptx(res, geral, sel))
+            pptx = st.session_state["_deck"][2]
     except Exception as e:
         st.error(f"Não consegui processar os arquivos: {e}")
         rodape()
@@ -1609,15 +1668,14 @@ def interface():
 
     # ---------------- resultado ----------------
     st.space("small")
-    meses_rel = sorted(fin["mes"].unique())
     c_mes, c_b1, c_b2 = st.columns([2, 1, 1], vertical_alignment="center")
     c_mes.html(f'<p class="fpa-mes">{res["mes_extenso"]}</p><p class="fpa-mes-sub">Mês de referência · '
                f'relatórios de {", ".join(_rotulo(m) for m in meses_rel)}</p>')
-    c_b1.download_button("Planilha resumida", xlsx, type="primary", icon=":material/table_chart:",
+    c_b1.download_button("Planilha resumida", xlsx, type="primary", icon=":material/table_chart:", on_click="ignore",
                          width="stretch", file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     if pptx is not None:
-        c_b2.download_button("Slides", pptx, type="primary", icon=":material/slideshow:",
+        c_b2.download_button("Slides", pptx, type="primary", icon=":material/slideshow:", on_click="ignore",
                              width="stretch", file_name=f"indicadores_slides_{res['mes_key']}.pptx",
                              mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
     else:
@@ -1690,11 +1748,10 @@ def interface():
             st.markdown(f"{icone} **{nome}** — {det}")
         with st.expander("Detalhes técnicos"):
             v = res["verificacoes"].copy()
-            inteiro = v["item"].str.contains(r"^Linhas|^Meses|\(linhas\)")
-            v["valor"] = [f"{x:,.0f}".replace(",", ".") if i else _br(x) for x, i in zip(v["valor"], inteiro)]
+            v["valor"] = _valores_verificacao(v)
             st.table(v.rename(columns={"item": "Item", "valor": "Valor", "observação": "Observação"})
                      .set_index("Item"))
-            st.caption(f"Mapeamento aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
+            st.caption(f"Mapeamento aplicado: {', '.join(a.name for a in mapa_arqs)} ({n_mapa} rubricas).")
 
     with t_pend:
         if not n_pend:
@@ -1735,7 +1792,16 @@ def _grafico_barras(df, cat, series):
             .properties(height=max(220, 28 * len(df) * len(nomes))))
 
 
+def _valores_verificacao(v):
+    """Coluna 'valor' das verificações no formato brasileiro (contagens sem casas decimais)."""
+    inteiro = v["item"].str.contains(r"^Linhas|^Meses|\(linhas\)")
+    return [f"{x:,.0f}".replace(",", ".") if i else _br(x) for x, i in zip(v["valor"], inteiro)]
+
+
 def cli(args):
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return
     flags_validas = ("--mapa", "--mapa-orc", "--mov", "--orcamento", "--orc-emenda", "--hist", "--slides")
     pos, flags = [], {}
     i = 0
@@ -1753,11 +1819,27 @@ def cli(args):
             i += 1
 
     def abrir(p):
-        with open(p, "rb") as f:
-            return f.read(), p
+        try:
+            with open(p, "rb") as f:
+                return f.read(), os.path.basename(p)
+        except OSError:
+            sys.exit(f"Erro: não encontrei o arquivo {p}.")
 
     if not flags.get("--mapa"):
         sys.exit("Erro: informe a planilha de mapeamento de rubricas com --mapa arquivo.xlsx.")
+    slides = None
+    if "--slides" in flags:
+        slides = [c.strip() for c in flags["--slides"][-1].split(",") if c.strip()]
+        desconhecidos = [c for c in slides if c not in SLIDES]
+        if desconhecidos:
+            sys.exit(f"Erro: slide desconhecido {', '.join(desconhecidos)}. Opções: {', '.join(SLIDES)}.")
+    try:
+        _cli_processar(pos, flags, abrir, slides)
+    except ValueError as e:
+        sys.exit(f"Erro: {e}")
+
+
+def _cli_processar(pos, flags, abrir, slides):
     mapa = ler_mapas([abrir(p) for p in flags["--mapa"]])
     fin, info = ler_relatorios([abrir(p) for p in pos], mapa)
     mov = ler_movimentacoes([abrir(p) for p in flags.get("--mov", [])], mapa)
@@ -1767,26 +1849,28 @@ def cli(args):
     mapa_orc = ler_mapas([abrir(p) for p in flags["--mapa-orc"]]) if "--mapa-orc" in flags else None
     res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
     v = res["verificacoes"].copy()
-    v["valor"] = v["valor"].map(lambda x: f"{x:,.2f}")
+    v["valor"] = _valores_verificacao(v)
     print(v.to_string(index=False))
     for aviso in res["avisos"]:
         print("ATENÇÃO:", aviso)
     nomes = (f"indicadores_resumo_{res['mes_key']}.xlsx", f"indicadores_slides_{res['mes_key']}.pptx")
     with open(nomes[0], "wb") as f:
         f.write(gerar_xlsx(res))
-    slides = None
-    if "--slides" in flags:
-        slides = [c.strip() for c in flags["--slides"][-1].split(",") if c.strip()]
-        desconhecidos = [c for c in slides if c not in SLIDES]
-        if desconhecidos:
-            sys.exit(f"Erro: slide desconhecido {', '.join(desconhecidos)}. Opções: {', '.join(SLIDES)}.")
     with open(nomes[1], "wb") as f:
         f.write(gerar_pptx(res, slides=slides))
     print("Gerados:", *nomes)
 
 
+def _no_streamlit():
+    try:
+        from streamlit.runtime import exists
+        return exists()
+    except ImportError:
+        return False
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1].lower().endswith((".xls", ".xlsx")):
-        cli(sys.argv[1:])
-    else:
+    if _no_streamlit():   # streamlit run app_indicadores.py
         interface()
+    else:                 # python app_indicadores.py ...
+        cli(sys.argv[1:])
