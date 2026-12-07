@@ -17,7 +17,8 @@ Arquivos (todos .xls/.xlsx, como saem do OngSys ou das planilhas da FPA):
 Como rodar:
   Interface web:    streamlit run app_indicadores.py
   Linha de comando: python app_indicadores.py relatorio1.xls [relatorio2.xls ...] --mapa estrutura.xlsx
-                    opções (podem se repetir): --mapa  --mov  --orcamento  --orc-emenda  --hist
+                    opções (podem se repetir): --mapa  --mapa-orc  --mov  --orcamento  --orc-emenda  --hist
+                    --slides capa,pot_mes,...  escolhe os slides do deck (chaves em SLIDES)
 """
 import io
 import os
@@ -806,6 +807,24 @@ EMENDA_NOME = "Janaina"    # aparece na capa da seção da Emenda ("" para não 
 ORDEM_INSUMOS = ["Gastronomia", "Manut. e reparo", "Economia criativa", "Jardinagem", "Hig. e limpeza",
                  "Corte e costura", "Lavanderia", "Cabeleireiro", "EPI"]
 
+# slides que podem ser escolhidos (ordem do deck); nomes curtos para caber na barra lateral
+SLIDES = {
+    "capa": "Capa",
+    "receitas": "Receitas totais",
+    "pot_mes": "POT: despesa do mês",
+    "pot_acum": "POT: acumulado",
+    "pot_mensal": "POT: mensal",
+    "pot_insumos": "POT: insumos",
+    "pot_cf": "POT: CF e cursos",
+    "pot_resc": "POT: rescisões",
+    "fpa": "FPA próprio",
+    "qd": "Quebrada Digital",
+    "emenda": "Emenda",
+    "secoes": "Capas de seção",
+}
+SECOES_SLIDES = {"secao_pot": ["pot_mes", "pot_acum", "pot_mensal", "pot_insumos", "pot_cf", "pot_resc"],
+                 "secao_fpa": ["fpa"], "secao_qd": ["qd"], "secao_emenda": ["emenda"]}
+
 FONTE, FONTE_LIGHT = "Poppins", "Poppins Light"
 FUNDO, BRANCO, PRETO = "FFFEFB", "FFFFFF", "000000"
 AZUL, LARANJA, LARANJA_2, ANIL = "3779E3", "F15922", "FF7337", "1800AD"
@@ -841,7 +860,9 @@ def _escala(maximo):
     return float(np.ceil(maximo / passo - 1e-9) * passo), float(passo)
 
 
-def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
+def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
+    """slides: chaves de SLIDES a incluir (None = todos). As capas de seção entram com "secoes" e se
+    algum slide da seção entrar. Slides que dependem de um arquivo opcional só saem com ele."""
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.dml.color import RGBColor
@@ -859,6 +880,11 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     rgb = RGBColor.from_string
     ESQ, CENTRO, DIR, JUST = PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT, PP_ALIGN.JUSTIFY
     LIN = XL_CHART_TYPE.LINE_MARKERS
+
+    marcas = []  # (chave, índice do primeiro slide do bloco)
+
+    def marca(chave):
+        marcas.append((chave, len(prs.slides)))
 
     per = pd.Period(res["mes_key"], "M")
     mes_ext, mes_abr, ano, aa = MESES_EXT[per.month - 1], MESES_ABR[per.month - 1], per.year, str(per.year)[2:]
@@ -1159,6 +1185,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     def titulo_pot(s, x=0.11, y=0.02, tam=40.0):
         texto(s, x, y, 6.0, "POT Redenção", tam, LARANJA, True)
 
+    marca("capa")
     # =============== 1. capa ===============
     s = slide(AZUL)
     texto(s, 0.0, 1.43, 13.333, "Financeiro", 146.4, BRANCO, True, CENTRO, trk=-3.1)
@@ -1167,6 +1194,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     forma(s, MSO_SHAPE.DONUT, 12.645, -0.24, 1.75, 1.75, FUNDO, [0.238])
     forma(s, MSO_SHAPE.DONUT, 0.12, 6.755, 1.75, 1.75, FUNDO, [0.238])
 
+    marca("receitas")
     # =============== 2. totalidade das receitas (FPA próprio) ===============
     if res["tem_mov"]:
         s = slide()
@@ -1181,9 +1209,11 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
         texto(s, centro(11.59, 3.4), 2.58, 3.4, ["Total de receitas", "no mês", brl(res["fpa_receita"])],
               26.7, ANIL, True, CENTRO, trk=-4.0)
 
+    marca("secao_pot")
     # =============== 3. seção POT ===============
     secao(["Projeto POT II"], 5.27, [3.06])
 
+    marca("pot_mes")
     # =============== 4. POT: despesa do mês ===============
     s = slide()
     titulo_pot(s)
@@ -1212,6 +1242,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
         qual = ("último mês" if n == tot else "penúltimo mês" if n == tot - 1 else f"{n}º mês") if n else mes_ext
         janela = res["meses_aditivo"]
 
+        marca("pot_acum")
         # =============== 5. projetado x realizado acumulado ===============
         s = slide()
         titulo_pot(s, 0.21, 0.16, 24)
@@ -1225,6 +1256,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
                [C_BARRA, C_AMARELO], tam=13.4, fmt_eixo=FMT_MI, gap=40, raio=0.05, cor_dentro=[BRANCO, PRETO],
                pcts={1: list(ac["pct_realizado"])})
 
+        marca("pot_mensal")
         # =============== 6. acompanhamento mensal ===============
         s = slide()
         titulo_pot(s, 0.0, -0.06)
@@ -1247,6 +1279,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
             grafico_linha(s, 0.41, 2.45, 12.52, 4.04, rot,
                           {"Despesa do mês": me["despesa"], "Saldo no mês": me["saldo"]}, [C_VERMELHO, AZUL])
 
+        marca("pot_insumos")
         # =============== 7. insumos projetado x realizado ===============
         s = slide()
         titulo_pot(s, 0.21, 0.16, 24)
@@ -1263,6 +1296,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
                tam=10.7, tam_rot=9.3, fmt_eixo=FMT_MIL, gap=45, raio=1.0, pcts={1: list(ins["pct_realizado"])})
         texto(s, 0.65, 6.23, 12.48, [[("OBS:", {"negrito": True}), (" (editar)", {})]], 18, alinhar=CENTRO, trk=0)
 
+    marca("pot_cf")
     # =============== 8. custo por CF e gasto por curso ===============
     s = slide()
     titulo_pot(s, 0.0, -0.06)
@@ -1279,6 +1313,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     texto(s, 7.08, 6.58, 0.3, "•", 14.4)
     texto(s, 7.32, 6.58, 5.98, "(editar)", 14.4, alinhar=JUST)
 
+    marca("pot_resc")
     # =============== 9. rescisões ===============
     s = slide()
     texto(s, 0.23, 0.21, 6.0, "POT Redenção", 37.3, LARANJA, True)
@@ -1299,9 +1334,11 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
            {"Valor": [res["demais_rh"], res["rescisoes"]]}, [C_ROXO], tam=10.7, fmt_eixo=FMT_MI1, gap=11, raio=0.127)
 
     if res["tem_mov"]:
+        marca("secao_fpa")
         # =============== 10. seção receitas e despesas próprias ===============
         secao([["RECEITAS E DESPESAS", "PRÓPRIAS"]], 3.43, [2.65], (11.14, 0.19))
 
+        marca("fpa")
         # =============== 11. FPA próprio ===============
         s = slide()
         texto(s, 0.12, 0.61, 6.0, ["FPA PRÓPRIO", f"{mes_ext}/{ano}"], 37.3, AZUL, True)
@@ -1326,9 +1363,11 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
                 (" corresponde aos gastos administrativos da fundação que não são financiados por projetos.",
                  {"fonte": FONTE_LIGHT, "trk": 0})]], 13.3, alinhar=CENTRO, entrelinha=1.14)
 
+        marca("secao_qd")
         # =============== 12. seção Quebrada Digital ===============
         secao(["CF Geraldo Spínola", "Quebrada Digital"], 3.87, [1.71, 3.85])
 
+        marca("qd")
         # =============== 13. Quebrada Digital ===============
         s = slide()
         texto(s, 0.23, 0.27, 13.1, f"FINANCEIRO - QUEBRADA DIGITAL - CF Geraldo Spinola - {mes_ext}/{ano}", 27,
@@ -1351,11 +1390,13 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
         texto(s, 0.10, 6.98, 11.0, [[("Despesa", {"negrito": True}), (": (editar)", {})]], 15, alinhar=JUST)
 
     if res["tem_emenda"]:
+        marca("secao_emenda")
         # =============== 14. seção Emenda ===============
         linhas = (["Projeto Emenda", "Parlamentar -", EMENDA_NOME] if EMENDA_NOME
                   else ["Projeto Emenda", "Parlamentar"])
         secao([linhas], 3.87, [1.71])
 
+        marca("emenda")
         # =============== 15. Emenda parlamentar ===============
         s = slide()
         texto(s, 0.13, 0.05, 7.5, ["FINANCEIRO - EMENDA PARLAMENTAR -",
@@ -1391,9 +1432,30 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
             texto(s, 2.4, 6.8, 9.0, f"NOTA: Neste mês de {mes_ext.lower()}, houve o pagamento de "
                                     f"{res['emenda_bolsas']} bolsas para os alunos.", 12, PRETO, True)
 
+    if slides is not None:
+        _filtrar_slides(prs, marcas, set(slides))
     buf = io.BytesIO()
     prs.save(buf)
     return buf.getvalue()
+
+
+def _filtrar_slides(prs, marcas, escolhidos):
+    """Tira do deck os blocos de slides que não foram escolhidos."""
+    def fica(chave):
+        if chave in SECOES_SLIDES:
+            return "secoes" in escolhidos and any(c in escolhidos for c in SECOES_SLIDES[chave])
+        return chave in escolhidos
+    total = len(prs.slides)
+    fora = set()
+    for i, (chave, ini) in enumerate(marcas):
+        fim = marcas[i + 1][1] if i + 1 < len(marcas) else total
+        if not fica(chave):
+            fora.update(range(ini, fim))
+    lista = prs.slides._sldIdLst
+    for idx in sorted(fora, reverse=True):
+        sld = lista[idx]
+        prs.part.drop_rel(sld.rId)
+        lista.remove(sld)
 
 
 # ----------------------------------------------------------------------------
@@ -1416,36 +1478,56 @@ def _logo_html():
             'alt="Fundação Porta Aberta">')
 
 
+def _compacto(v):
+    """1023993.35 -> 'R$ 1,02 mi'; 70798.7 -> 'R$ 70,8 mil'."""
+    if v is None or pd.isna(v):
+        return "—"
+    if abs(v) >= 1e6:
+        return "R$ " + f"{v / 1e6:.2f}".replace(".", ",") + " mi"
+    if abs(v) >= 1e3:
+        return "R$ " + f"{v / 1e3:.1f}".replace(".", ",") + " mil"
+    return brl(v)
+
+
 def interface():
     import streamlit as st
 
     tem_logo = os.path.exists(LOGO_FPA)
     st.set_page_config(page_title="Indicadores financeiros | Fundação Porta Aberta",
-                       page_icon=LOGO_FPA if tem_logo else "📊", layout="wide")
+                       page_icon=LOGO_FPA if tem_logo else "📊", layout="wide",
+                       initial_sidebar_state="auto")
     st.html(f"""<style>
-        .block-container {{ max-width:1100px; padding-top:2.5rem; }}
-        .fpa-topo {{ display:flex; align-items:center; gap:2rem; flex-wrap:wrap; }}
-        .fpa-topo img {{ width:240px; max-width:60vw; height:auto; display:block; }}
-        .fpa-titulo {{ font-size:2.4rem; font-weight:600; color:#1F1F1F; margin:0; line-height:1.1;
+        .block-container {{ max-width:1200px; padding-top:2rem; }}
+        .fpa-topo {{ display:flex; align-items:center; gap:1.75rem; flex-wrap:wrap; }}
+        .fpa-topo img {{ width:200px; max-width:50vw; height:auto; display:block; }}
+        .fpa-titulo {{ font-size:2.1rem; font-weight:600; color:#1F1F1F; margin:0; line-height:1.1;
                        letter-spacing:-.01em; }}
-        .fpa-sub {{ color:#5F5F5F; font-size:1rem; margin:.4rem 0 0 0; }}
-        .fpa-traco {{ width:48px; height:3px; background:#{LARANJA_FPA}; border-radius:2px; margin:.9rem 0 0 0; }}
-        .fpa-rodape {{ margin-top:4rem; padding-top:1rem; border-top:1px solid #ECECEC;
-                       color:#5F5F5F; font-size:.85rem; }}
+        .fpa-sub {{ color:#5F5F5F; font-size:.95rem; margin:.35rem 0 0 0; }}
+        .fpa-vazio {{ margin-top:1.5rem; padding:1.5rem 1.75rem; border:1px dashed #D6D6D6; border-radius:.75rem;
+                      color:#3A3A3A; }}
+        .fpa-vazio b {{ color:#1F1F1F; }}
+        .fpa-vazio p {{ margin:.25rem 0; }}
+        .fpa-mes {{ font-size:1.6rem; font-weight:600; color:#1F1F1F; margin:0; line-height:1.2; }}
+        .fpa-mes-sub {{ color:#5F5F5F; font-size:.9rem; margin:.2rem 0 0 0; }}
+        .fpa-secao {{ font-size:.75rem; font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+                      color:#{AZUL_FPA}; margin:.75rem 0 .25rem 0; }}
+        .fpa-rodape {{ margin-top:3.5rem; padding-top:1rem; border-top:1px solid #ECECEC;
+                       color:#5F5F5F; font-size:.8rem; }}
         .fpa-rodape a {{ color:#{AZUL_FPA}; text-decoration:none; font-weight:600; }}
-        h3 {{ font-size:1.35rem !important; }}
         /* textos fixos do Streamlit em inglês ("200MB per file") */
         [data-testid="stFileUploaderDropzoneInstructions"] span {{ display:none; }}
         [data-testid="stFileUploaderDropzoneInstructions"] > div::after {{
-            content:"Arraste o arquivo aqui ou clique em Upload"; color:#6B6B6B; font-size:.85rem; }}
-        @media (max-width: 640px) {{ .fpa-topo {{ gap:1rem; }} .fpa-topo img {{ width:180px; }}
-                                     .fpa-titulo {{ font-size:1.8rem; }} }}
+            content:"ou arraste aqui"; color:#6B6B6B; font-size:.85rem; }}
+        @media (max-width: 640px) {{ .fpa-topo {{ gap:1rem; }} .fpa-topo img {{ width:160px; }}
+                                     .fpa-titulo {{ font-size:1.7rem; }} }}
         </style>""")
     st.html(f"""<div class="fpa-topo">{_logo_html()}<div>
         <p class="fpa-titulo">Indicadores financeiros</p>
-        <p class="fpa-sub">Relatórios do OngSys → planilha resumida e slides do mês.</p>
-        <div class="fpa-traco"></div></div></div>""")
-    st.space("small")
+        <p class="fpa-sub">Relatórios do OngSys → planilha resumida e slides do mês.</p></div></div>""")
+
+    def rodape():
+        st.html('<div class="fpa-rodape"><a href="https://www.portaaberta.org.br/" target="_blank">'
+                'Fundação Porta Aberta</a> · Os arquivos são processados na memória e não ficam salvos.</div>')
 
     # senha opcional: defina "senha" nos Secrets do Streamlit para proteger o app
     try:
@@ -1456,107 +1538,175 @@ def interface():
         digitada = st.sidebar.text_input("Senha", type="password")
         if digitada != senha:
             st.info("Digite a senha na barra lateral para continuar.")
+            rodape()
             st.stop()
 
-    st.write("Envie o **relatório financeiro** exportado do OngSys (o original ou a versão editada) e a "
-             "**planilha de mapeamento de rubricas**. Os outros arquivos são opcionais e liberam mais slides. "
-             "Os dados são processados na memória e não ficam salvos.")
-
-    xls, planilha = "Arquivos .xls ou .xlsx.", "Arquivos .csv, .xls ou .xlsx."
-    st.subheader(":blue[1.] Arquivos obrigatórios")
-    c1, c2 = st.columns(2)
-    fin_arqs = c1.file_uploader("Relatório financeiro do OngSys (pode enviar vários meses)",
-                                type=["xls", "xlsx"], accept_multiple_files=True, help=xls)
-    mapa_arqs = c2.file_uploader("Mapeamento de rubricas (uma ou mais Estruturas: Projeto, Rubrica, Grupo)",
-                                 type=["csv", "xlsx", "xls"], accept_multiple_files=True, help=planilha)
-
-    st.space("small")
-    st.subheader(":blue[2.] Arquivos opcionais")
-    st.caption("Liberam mais slides: orçamentos, FPA próprio, Quebrada Digital e Emenda.")
-    c1, c2 = st.columns(2)
-    orc_arq = c1.file_uploader("Orçamento POT (projetado x realizado, acumulado e insumos)",
-                               type=["xls", "xlsx"], help=xls)
-    mapa_orc_arqs = c2.file_uploader("Estrutura do orçamento POT (mapeamento usado no orçamento; "
-                                     "se não enviar, usa o mapeamento de rubricas)",
-                                     type=["csv", "xlsx", "xls"], accept_multiple_files=True, help=planilha)
-    mov_arqs = c1.file_uploader("Movimentação detalhada (FPA próprio, Quebrada Digital e Emenda)",
-                                type=["xls", "xlsx"], accept_multiple_files=True, help=xls)
-    orc_em_arq = c2.file_uploader("Orçamento Emenda parlamentar (previsto x realizado)",
-                                  type=["xls", "xlsx"], help=xls)
-    with st.expander("Opções"):
-        geral = st.checkbox("Somar o CF '1 - GERAL' em Glicério (como no slide de agosto)", value=True)
-        hist_arq = st.file_uploader("Planilha resumida de um mês anterior (séries e acumulados)",
-                                    type=["xlsx"], help="Arquivo .xlsx gerado por este app.")
-
-    def rodape():
-        st.html('<div class="fpa-rodape"><a href="https://www.portaaberta.org.br/" target="_blank">'
-                'Fundação Porta Aberta</a> · qualificação profissional para a re/inserção social e produtiva'
-                '</div>')
+    # ---------------- barra lateral: arquivos ----------------
+    sb = st.sidebar
+    sb.header("Arquivos")
+    sb.html('<p class="fpa-secao">Obrigatórios</p>')
+    fin_arqs = sb.file_uploader(
+        "Relatório financeiro (OngSys)", type=["xls", "xlsx"], accept_multiple_files=True,
+        help="Exportado do OngSys, original ou editado. Pode enviar vários meses de uma vez.")
+    mapa_arqs = sb.file_uploader(
+        "Mapeamento de rubricas", type=["csv", "xlsx", "xls"], accept_multiple_files=True,
+        help="Uma ou mais Estruturas (colunas Projeto, Rubrica e Grupo). O Grupo define a área de cada despesa.")
+    sb.html('<p class="fpa-secao">Opcionais</p>')
+    orc_arq = sb.file_uploader(
+        "Orçamento POT", type=["xls", "xlsx"],
+        help="Libera o projetado x realizado do mês e acumulado, o acompanhamento mensal e os insumos.")
+    mapa_orc_arqs = sb.file_uploader(
+        "Estrutura do orçamento POT", type=["csv", "xlsx", "xls"], accept_multiple_files=True,
+        help="Mapeamento usado no orçamento. Se não enviar, usa o mapeamento de rubricas.")
+    mov_arqs = sb.file_uploader(
+        "Movimentação detalhada", type=["xls", "xlsx"], accept_multiple_files=True,
+        help="Libera os slides de FPA próprio, Quebrada Digital e Emenda.")
+    orc_em_arq = sb.file_uploader(
+        "Orçamento da Emenda", type=["xls", "xlsx"], help="Libera o previsto x realizado da Emenda parlamentar.")
+    with sb.expander("Opções"):
+        geral = st.checkbox("Somar o CF '1 - GERAL' em Glicério", value=True,
+                            help="Como no slide de agosto.")
+        hist_arq = st.file_uploader(
+            "Planilha resumida do mês anterior", type=["xlsx"],
+            help="Gerada por este app no mês anterior. Continua as séries e os acumulados.")
+    with sb.expander("Avançado"):
+        slides_escolhidos = st.pills(
+            "Slides do deck", list(SLIDES), format_func=SLIDES.get, selection_mode="multi",
+            default=list(SLIDES), key="slides",
+            help="Desmarque os slides que não devem ir para o deck. Alguns só saem com o arquivo opcional: "
+                 "**Receitas totais**, **FPA próprio** e **Quebrada Digital** precisam da movimentação "
+                 "detalhada; **POT: acumulado**, **mensal** e **insumos** precisam do Orçamento POT. "
+                 "As capas de seção acompanham o conteúdo de cada seção.")
+        st.button("Marcar todos", icon=":material/select_all:", type="tertiary",
+                  on_click=lambda: st.session_state.update(slides=list(SLIDES)))
 
     if not fin_arqs or not mapa_arqs:
-        st.info("Envie o relatório financeiro e a planilha de mapeamento para continuar.")
+        st.html("""<div class="fpa-vazio">
+            <p><b>Para começar</b>, envie na barra lateral o <b>relatório financeiro</b> e o
+            <b>mapeamento de rubricas</b>.<br><span style="color:#6B6B6B;font-size:.9rem">No celular, abra a barra lateral pelo botão » no canto superior esquerdo.</span></p>
+            <p>Os outros arquivos são opcionais e liberam mais slides.</p></div>""")
         rodape()
         st.stop()
 
+    # ---------------- processamento ----------------
     par = lambda arqs: [(a.getvalue(), a.name) for a in arqs]
     try:
-        mapa = ler_mapas(par(mapa_arqs))
-        fin, info = ler_relatorios(par(fin_arqs), mapa)
-        mov = ler_movimentacoes(par(mov_arqs or []), mapa)
-        orc = ler_orcamento(orc_arq.getvalue(), orc_arq.name) if orc_arq else None
-        orc_em = ler_orcamento(orc_em_arq.getvalue(), orc_em_arq.name) if orc_em_arq else None
-        hist = ler_historico(hist_arq.getvalue()) if hist_arq else None
-        mapa_orc = ler_mapas(par(mapa_orc_arqs)) if mapa_orc_arqs else None
-        res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
-        xlsx = gerar_xlsx(res, geral)
-        pptx = gerar_pptx(res, geral)
+        with st.spinner("Processando os arquivos…"):
+            mapa = ler_mapas(par(mapa_arqs))
+            fin, info = ler_relatorios(par(fin_arqs), mapa)
+            mov = ler_movimentacoes(par(mov_arqs or []), mapa)
+            orc = ler_orcamento(orc_arq.getvalue(), orc_arq.name) if orc_arq else None
+            orc_em = ler_orcamento(orc_em_arq.getvalue(), orc_em_arq.name) if orc_em_arq else None
+            hist = ler_historico(hist_arq.getvalue()) if hist_arq else None
+            mapa_orc = ler_mapas(par(mapa_orc_arqs)) if mapa_orc_arqs else None
+            res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
+            xlsx = gerar_xlsx(res, geral)
+            pptx = gerar_pptx(res, geral, slides_escolhidos) if slides_escolhidos else None
     except Exception as e:
         st.error(f"Não consegui processar os arquivos: {e}")
+        rodape()
         st.stop()
 
+    # ---------------- resultado ----------------
     st.space("small")
-    st.success(f"Mês de referência: {res['mes_extenso']}")
-    c1, c2 = st.columns(2)
-    c1.download_button("Baixar planilha resumida", xlsx, type="primary", icon=":material/table_chart:",
-                       width="stretch", file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    c2.download_button("Baixar slides com gráficos", pptx, type="primary", icon=":material/slideshow:",
-                       width="stretch", file_name=f"indicadores_slides_{res['mes_key']}.pptx",
-                       mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
-    st.caption(f"Mapeamento de rubricas aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
+    meses_rel = sorted(fin["mes"].unique())
+    c_mes, c_b1, c_b2 = st.columns([2, 1, 1], vertical_alignment="center")
+    c_mes.html(f'<p class="fpa-mes">{res["mes_extenso"]}</p><p class="fpa-mes-sub">Mês de referência · '
+               f'relatórios de {", ".join(_rotulo(m) for m in meses_rel)}</p>')
+    c_b1.download_button("Planilha resumida", xlsx, type="primary", icon=":material/table_chart:",
+                         width="stretch", file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
+                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    if pptx is not None:
+        c_b2.download_button("Slides", pptx, type="primary", icon=":material/slideshow:",
+                             width="stretch", file_name=f"indicadores_slides_{res['mes_key']}.pptx",
+                             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    else:
+        c_b2.button("Slides", icon=":material/slideshow:", width="stretch", disabled=True,
+                    help="Nenhum slide selecionado em Avançado.")
 
-    avisos = list(res["avisos"])
+    # indicadores de destaque
+    proj = res["projetado_total"]
+    tem_proj = pd.notna(proj) and proj > 0
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Despesa realizada", _compacto(res["realizado_total"]), border=True,
+              help=f"POT II, 6 áreas: {brl(res['realizado_total'])}")
+    k2.metric("Despesa projetada", _compacto(proj) if tem_proj else "—", border=True,
+              help=f"Orçamento POT do mês: {brl(proj)}" if tem_proj else "Envie o Orçamento POT.")
+    k3.metric("Execução do projetado",
+              f"{res['realizado_total'] / proj:.0%}".replace(".", ",") if tem_proj else "—", border=True,
+              help="Despesa realizada ÷ projetada no mês." if tem_proj else "Envie o Orçamento POT.")
+    k4.metric("Rescisões do mês", _compacto(res["rescisoes"]), border=True,
+              help=f"{brl(res['rescisoes'])} · acumulado {res['periodo_acum']}: {brl(res['rescisoes_acum'])}")
+
+    # avisos que pedem ação (os só informativos ficam de fora)
+    avisos = [a for a in res["avisos"] if not a.startswith("Relatórios financeiros com")]
     if not res["tem_mov"]:
-        avisos.append("Sem a movimentação detalhada do mês, os slides de FPA próprio e Quebrada Digital "
+        avisos.append("Sem a movimentação detalhada do mês: os slides de FPA próprio e Quebrada Digital "
                       "não foram gerados.")
     if avisos:
-        st.warning("**Confira antes de usar**\n\n" + "\n".join(f"- {a}" for a in avisos),
+        st.warning(avisos[0] if len(avisos) == 1 else "\n".join(f"- {a}" for a in avisos),
                    icon=":material/warning:")
 
-    st.space("small")
-    st.subheader("Verificações")
-    v = res["verificacoes"].copy()
-    inteiro = v["item"].str.contains(r"^Linhas|^Meses|\(linhas\)")
-    v["valor"] = [f"{x:,.0f}".replace(",", ".") if i else _br(x) for x, i in zip(v["valor"], inteiro)]
-    st.table(v.rename(columns={"item": "Item", "valor": "Valor", "observação": "Observação"})
-             .set_index("Item"))
-    if len(res["nao_mapeadas"]):
-        st.warning("Há despesas com rubrica sem grupo na planilha de mapeamento. Elas não entram nas 6 áreas.")
-        st.dataframe(res["nao_mapeadas"], hide_index=True)
-    if res["tem_orc"] and len(res["orc_pendencias"]):
-        st.warning("Há rubricas do orçamento sem grupo na planilha de mapeamento. Elas ficam fora do projetado.")
-        st.dataframe(res["orc_pendencias"], hide_index=True)
+    # verificações essenciais
+    sem_grupo = float(res["nao_mapeadas"]["valor"].sum()) if len(res["nao_mapeadas"]) else 0.0
+    checks = [("Despesas com rubrica sem grupo no mapeamento", sem_grupo == 0,
+               "nenhuma" if sem_grupo == 0 else f"{brl(sem_grupo)} (ver Pendências)"),
+              ("CF '1 - GERAL' sem rateio", res["cf_geral"] == 0,
+               "nada pendente" if res["cf_geral"] == 0 else brl(res["cf_geral"]))]
+    if res["tem_orc"]:
+        orc_sem = float(res["orc_pendencias"]["total"].sum())
+        n_tot = len(res["meses_aditivo"])
+        n_ok = n_tot - len(res["meses_sem_dados"])
+        checks += [("Rubricas do orçamento sem grupo", orc_sem == 0,
+                    "nenhuma" if orc_sem == 0 else f"{brl(orc_sem)} (ver Pendências)"),
+                   ("Meses do aditivo com dados", n_ok == n_tot, f"{n_ok} de {n_tot}")]
+    n_alertas = sum(not ok for _, ok, _ in checks)
+    n_pend = len(res["nao_mapeadas"]) + (len(res["orc_pendencias"]) if res["tem_orc"] else 0)
 
     st.space("small")
-    st.subheader("Pré-visualização")
-    a, b, c = st.columns(3)
-    a.caption("Despesa por área")
-    series = {"realizado": "Realizado"} | ({"projetado": "Projetado"} if res["tem_orc"] else {})
-    a.altair_chart(_grafico_barras(res["area"], "area", series), width="stretch")
-    b.caption("Custo por CF")
-    b.altair_chart(_grafico_barras(tabela_cf(res, geral), "cf", {"valor": "Custo"}), width="stretch")
-    c.caption("Gasto por curso")
-    c.altair_chart(_grafico_barras(res["curso"], "curso", {"valor": "Gasto"}), width="stretch")
+    t_graf, t_verif, t_pend = st.tabs([
+        "Visão geral",
+        "Verificações" + (f" · {n_alertas} alerta{'s' if n_alertas > 1 else ''}" if n_alertas else ""),
+        "Pendências" + (f" · {n_pend}" if n_pend else "")])
+
+    with t_graf:
+        g1, g2 = st.columns(2, gap="large")
+        series = {"realizado": "Realizado"} | ({"projetado": "Projetado"} if res["tem_orc"] else {})
+        g1.markdown("**Despesa por área**")
+        g1.altair_chart(_grafico_barras(res["area"], "area", series), width="stretch")
+        g2.markdown("**Custo por CF**")
+        g2.altair_chart(_grafico_barras(tabela_cf(res, geral), "cf", {"valor": "Custo"}), width="stretch")
+        g3, g4 = st.columns(2, gap="large")
+        g3.markdown("**Gasto por curso**")
+        g3.altair_chart(_grafico_barras(res["curso"], "curso", {"valor": "Gasto"}), width="stretch")
+        g4.markdown("**Gastos com RH**")
+        rh = pd.DataFrame({"tipo": ["Demais gastos com RH", "Rescisões"],
+                           "valor": [res["demais_rh"], res["rescisoes"]]})
+        g4.altair_chart(_grafico_barras(rh, "tipo", {"valor": "Valor"}), width="stretch")
+
+    with t_verif:
+        for nome, ok, det in checks:
+            icone = ":green[:material/check_circle:]" if ok else ":orange[:material/error:]"
+            st.markdown(f"{icone} **{nome}** — {det}")
+        with st.expander("Detalhes técnicos"):
+            v = res["verificacoes"].copy()
+            inteiro = v["item"].str.contains(r"^Linhas|^Meses|\(linhas\)")
+            v["valor"] = [f"{x:,.0f}".replace(",", ".") if i else _br(x) for x, i in zip(v["valor"], inteiro)]
+            st.table(v.rename(columns={"item": "Item", "valor": "Valor", "observação": "Observação"})
+                     .set_index("Item"))
+            st.caption(f"Mapeamento aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
+
+    with t_pend:
+        if not n_pend:
+            st.markdown(":green[:material/check_circle:] Nenhuma pendência: todas as rubricas têm grupo no "
+                        "mapeamento.")
+        if len(res["nao_mapeadas"]):
+            st.markdown("**Despesas com rubrica sem grupo** — não entram nas 6 áreas. "
+                        "Inclua o grupo na planilha de mapeamento.")
+            st.dataframe(res["nao_mapeadas"], hide_index=True, width="stretch")
+        if res["tem_orc"] and len(res["orc_pendencias"]):
+            st.markdown("**Rubricas do orçamento sem grupo** — ficam fora do projetado.")
+            st.dataframe(res["orc_pendencias"], hide_index=True, width="stretch")
     rodape()
 
 
@@ -1586,7 +1736,7 @@ def _grafico_barras(df, cat, series):
 
 
 def cli(args):
-    flags_validas = ("--mapa", "--mapa-orc", "--mov", "--orcamento", "--orc-emenda", "--hist")
+    flags_validas = ("--mapa", "--mapa-orc", "--mov", "--orcamento", "--orc-emenda", "--hist", "--slides")
     pos, flags = [], {}
     i = 0
     while i < len(args):
@@ -1624,8 +1774,14 @@ def cli(args):
     nomes = (f"indicadores_resumo_{res['mes_key']}.xlsx", f"indicadores_slides_{res['mes_key']}.pptx")
     with open(nomes[0], "wb") as f:
         f.write(gerar_xlsx(res))
+    slides = None
+    if "--slides" in flags:
+        slides = [c.strip() for c in flags["--slides"][-1].split(",") if c.strip()]
+        desconhecidos = [c for c in slides if c not in SLIDES]
+        if desconhecidos:
+            sys.exit(f"Erro: slide desconhecido {', '.join(desconhecidos)}. Opções: {', '.join(SLIDES)}.")
     with open(nomes[1], "wb") as f:
-        f.write(gerar_pptx(res))
+        f.write(gerar_pptx(res, slides=slides))
     print("Gerados:", *nomes)
 
 

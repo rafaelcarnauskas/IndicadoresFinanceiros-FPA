@@ -15,6 +15,7 @@ headingFontWeights = 600
 chartCategoricalColors = ["#0074BC", "#F15A22", "#FFBD59", "#6CE5E8", "#9761CE", "#61C882"]
 
 [theme.sidebar]
+secondaryBackgroundColor = "#FFFFFF"     # campos de upload brancos sobre a barra lateral cinza
 backgroundColor = "#F7F7F5"
 borderColor = "#ECECEC"
 
