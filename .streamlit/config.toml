@@ -1,0 +1,25 @@
+# Identidade visual da Fundação Porta Aberta (cores do logo e do site portaaberta.org.br), estética minimalista
+[theme]
+base = "light"
+primaryColor = "#0074BC"             # azul FPA: botões e seleção (texto branco com contraste AA)
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F7F7F5"
+textColor = "#1F1F1F"
+linkColor = "#0074BC"
+blueColor = "#0074BC"
+blueTextColor = "#0074BC"
+borderColor = "#ECECEC"
+baseRadius = "0.5rem"
+font = "Poppins:https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap"
+headingFontWeights = 600
+chartCategoricalColors = ["#0074BC", "#F15A22", "#FFBD59", "#6CE5E8", "#9761CE", "#61C882"]
+
+[theme.sidebar]
+backgroundColor = "#F7F7F5"
+borderColor = "#ECECEC"
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

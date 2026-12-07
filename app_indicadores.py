@@ -250,7 +250,10 @@ def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
     código de rubrica válido (ex.: títulos de seção) ou sem grupo são ignoradas.
     """
     def abrir(header):
-        if nome.lower().endswith((".xls", ".xlsx")):
+        if nome.lower().endswith(".xls"):  # .xls do OngSys vem "corrompido" para o xlrd: abre tolerante
+            wb = xlrd.open_workbook(file_contents=conteudo, ignore_workbook_corruption=True)
+            return pd.read_excel(wb, dtype=str, header=header, engine="xlrd")
+        if nome.lower().endswith(".xlsx"):
             return pd.read_excel(io.BytesIO(conteudo), dtype=str, header=header)
         return pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python", dtype=str, header=header)
 
@@ -1396,10 +1399,53 @@ def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
 # ----------------------------------------------------------------------------
 # Interface (Streamlit) e linha de comando
 # ----------------------------------------------------------------------------
+AZUL_FPA, LARANJA_FPA = "0074BC", "F15A22"  # cores do logo e do site da FPA (interface web)
+
+
+def _logo_html():
+    """Logo como <img> embutido, sem a margem transparente do PNG e sem o Streamlit reduzir a imagem."""
+    if not os.path.exists(LOGO_FPA):
+        return ""
+    import base64
+    from PIL import Image
+    im = Image.open(LOGO_FPA)
+    caixa = im.getchannel("A").getbbox() if "A" in im.getbands() else None
+    buf = io.BytesIO()
+    (im.crop(caixa) if caixa else im).save(buf, format="PNG")
+    return (f'<img src="data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}" '
+            'alt="Fundação Porta Aberta">')
+
+
 def interface():
     import streamlit as st
 
-    st.set_page_config(page_title="Indicadores financeiros FPA", page_icon="📊", layout="wide")
+    tem_logo = os.path.exists(LOGO_FPA)
+    st.set_page_config(page_title="Indicadores financeiros | Fundação Porta Aberta",
+                       page_icon=LOGO_FPA if tem_logo else "📊", layout="wide")
+    st.html(f"""<style>
+        .block-container {{ max-width:1100px; padding-top:2.5rem; }}
+        .fpa-topo {{ display:flex; align-items:center; gap:2rem; flex-wrap:wrap; }}
+        .fpa-topo img {{ width:240px; max-width:60vw; height:auto; display:block; }}
+        .fpa-titulo {{ font-size:2.4rem; font-weight:600; color:#1F1F1F; margin:0; line-height:1.1;
+                       letter-spacing:-.01em; }}
+        .fpa-sub {{ color:#5F5F5F; font-size:1rem; margin:.4rem 0 0 0; }}
+        .fpa-traco {{ width:48px; height:3px; background:#{LARANJA_FPA}; border-radius:2px; margin:.9rem 0 0 0; }}
+        .fpa-rodape {{ margin-top:4rem; padding-top:1rem; border-top:1px solid #ECECEC;
+                       color:#5F5F5F; font-size:.85rem; }}
+        .fpa-rodape a {{ color:#{AZUL_FPA}; text-decoration:none; font-weight:600; }}
+        h3 {{ font-size:1.35rem !important; }}
+        /* textos fixos do Streamlit em inglês ("200MB per file") */
+        [data-testid="stFileUploaderDropzoneInstructions"] span {{ display:none; }}
+        [data-testid="stFileUploaderDropzoneInstructions"] > div::after {{
+            content:"Arraste o arquivo aqui ou clique em Upload"; color:#6B6B6B; font-size:.85rem; }}
+        @media (max-width: 640px) {{ .fpa-topo {{ gap:1rem; }} .fpa-topo img {{ width:180px; }}
+                                     .fpa-titulo {{ font-size:1.8rem; }} }}
+        </style>""")
+    st.html(f"""<div class="fpa-topo">{_logo_html()}<div>
+        <p class="fpa-titulo">Indicadores financeiros</p>
+        <p class="fpa-sub">Relatórios do OngSys → planilha resumida e slides do mês.</p>
+        <div class="fpa-traco"></div></div></div>""")
+    st.space("small")
 
     # senha opcional: defina "senha" nos Secrets do Streamlit para proteger o app
     try:
@@ -1412,30 +1458,44 @@ def interface():
             st.info("Digite a senha na barra lateral para continuar.")
             st.stop()
 
-    st.title("Indicadores financeiros")
     st.write("Envie o **relatório financeiro** exportado do OngSys (o original ou a versão editada) e a "
              "**planilha de mapeamento de rubricas**. Os outros arquivos são opcionais e liberam mais slides. "
              "Os dados são processados na memória e não ficam salvos.")
 
-    fin_arqs = st.file_uploader("Relatório financeiro do OngSys (pode enviar vários meses)",
-                                type=["xls", "xlsx"], accept_multiple_files=True)
-    mapa_arqs = st.file_uploader("Mapeamento de rubricas (uma ou mais Estruturas: Projeto, Rubrica, Grupo)",
-                                 type=["csv", "xlsx", "xls"], accept_multiple_files=True)
-    orc_arq = st.file_uploader("Orçamento POT (opcional: projetado x realizado, acumulado e insumos)",
-                               type=["xls", "xlsx"])
-    mapa_orc_arqs = st.file_uploader("Estrutura do orçamento POT (opcional: mapeamento usado no orçamento; "
+    xls, planilha = "Arquivos .xls ou .xlsx.", "Arquivos .csv, .xls ou .xlsx."
+    st.subheader(":blue[1.] Arquivos obrigatórios")
+    c1, c2 = st.columns(2)
+    fin_arqs = c1.file_uploader("Relatório financeiro do OngSys (pode enviar vários meses)",
+                                type=["xls", "xlsx"], accept_multiple_files=True, help=xls)
+    mapa_arqs = c2.file_uploader("Mapeamento de rubricas (uma ou mais Estruturas: Projeto, Rubrica, Grupo)",
+                                 type=["csv", "xlsx", "xls"], accept_multiple_files=True, help=planilha)
+
+    st.space("small")
+    st.subheader(":blue[2.] Arquivos opcionais")
+    st.caption("Liberam mais slides: orçamentos, FPA próprio, Quebrada Digital e Emenda.")
+    c1, c2 = st.columns(2)
+    orc_arq = c1.file_uploader("Orçamento POT (projetado x realizado, acumulado e insumos)",
+                               type=["xls", "xlsx"], help=xls)
+    mapa_orc_arqs = c2.file_uploader("Estrutura do orçamento POT (mapeamento usado no orçamento; "
                                      "se não enviar, usa o mapeamento de rubricas)",
-                                     type=["csv", "xlsx", "xls"], accept_multiple_files=True)
-    mov_arqs = st.file_uploader("Movimentação detalhada (opcional: FPA próprio, Quebrada Digital e Emenda)",
-                                type=["xls", "xlsx"], accept_multiple_files=True)
-    orc_em_arq = st.file_uploader("Orçamento Emenda parlamentar (opcional: previsto x realizado)",
-                                  type=["xls", "xlsx"])
+                                     type=["csv", "xlsx", "xls"], accept_multiple_files=True, help=planilha)
+    mov_arqs = c1.file_uploader("Movimentação detalhada (FPA próprio, Quebrada Digital e Emenda)",
+                                type=["xls", "xlsx"], accept_multiple_files=True, help=xls)
+    orc_em_arq = c2.file_uploader("Orçamento Emenda parlamentar (previsto x realizado)",
+                                  type=["xls", "xlsx"], help=xls)
     with st.expander("Opções"):
         geral = st.checkbox("Somar o CF '1 - GERAL' em Glicério (como no slide de agosto)", value=True)
-        hist_arq = st.file_uploader("Planilha resumida de um mês anterior (opcional: séries e acumulados)",
-                                    type=["xlsx"])
+        hist_arq = st.file_uploader("Planilha resumida de um mês anterior (séries e acumulados)",
+                                    type=["xlsx"], help="Arquivo .xlsx gerado por este app.")
+
+    def rodape():
+        st.html('<div class="fpa-rodape"><a href="https://www.portaaberta.org.br/" target="_blank">'
+                'Fundação Porta Aberta</a> · qualificação profissional para a re/inserção social e produtiva'
+                '</div>')
+
     if not fin_arqs or not mapa_arqs:
         st.info("Envie o relatório financeiro e a planilha de mapeamento para continuar.")
+        rodape()
         st.stop()
 
     par = lambda arqs: [(a.getvalue(), a.name) for a in arqs]
@@ -1454,24 +1514,32 @@ def interface():
         st.error(f"Não consegui processar os arquivos: {e}")
         st.stop()
 
+    st.space("small")
     st.success(f"Mês de referência: {res['mes_extenso']}")
-    st.caption(f"Mapeamento de rubricas aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
-    for aviso in res["avisos"]:
-        st.warning(aviso)
-    if not res["tem_mov"]:
-        st.info("Sem a movimentação detalhada do mês, os slides de FPA próprio e Quebrada Digital não foram gerados.")
     c1, c2 = st.columns(2)
-    c1.download_button("Baixar planilha resumida", xlsx,
-                       file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
+    c1.download_button("Baixar planilha resumida", xlsx, type="primary", icon=":material/table_chart:",
+                       width="stretch", file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    c2.download_button("Baixar slides com gráficos", pptx,
-                       file_name=f"indicadores_slides_{res['mes_key']}.pptx",
+    c2.download_button("Baixar slides com gráficos", pptx, type="primary", icon=":material/slideshow:",
+                       width="stretch", file_name=f"indicadores_slides_{res['mes_key']}.pptx",
                        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    st.caption(f"Mapeamento de rubricas aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
 
+    avisos = list(res["avisos"])
+    if not res["tem_mov"]:
+        avisos.append("Sem a movimentação detalhada do mês, os slides de FPA próprio e Quebrada Digital "
+                      "não foram gerados.")
+    if avisos:
+        st.warning("**Confira antes de usar**\n\n" + "\n".join(f"- {a}" for a in avisos),
+                   icon=":material/warning:")
+
+    st.space("small")
     st.subheader("Verificações")
     v = res["verificacoes"].copy()
-    v["valor"] = v["valor"].map(lambda x: f"{x:,.2f}")
-    st.dataframe(v, hide_index=True, width="stretch")
+    inteiro = v["item"].str.contains(r"^Linhas|^Meses|\(linhas\)")
+    v["valor"] = [f"{x:,.0f}".replace(",", ".") if i else _br(x) for x, i in zip(v["valor"], inteiro)]
+    st.table(v.rename(columns={"item": "Item", "valor": "Valor", "observação": "Observação"})
+             .set_index("Item"))
     if len(res["nao_mapeadas"]):
         st.warning("Há despesas com rubrica sem grupo na planilha de mapeamento. Elas não entram nas 6 áreas.")
         st.dataframe(res["nao_mapeadas"], hide_index=True)
@@ -1479,14 +1547,42 @@ def interface():
         st.warning("Há rubricas do orçamento sem grupo na planilha de mapeamento. Elas ficam fora do projetado.")
         st.dataframe(res["orc_pendencias"], hide_index=True)
 
+    st.space("small")
     st.subheader("Pré-visualização")
     a, b, c = st.columns(3)
     a.caption("Despesa por área")
-    a.bar_chart(res["area"].set_index("area")[["realizado"] + (["projetado"] if res["tem_orc"] else [])])
+    series = {"realizado": "Realizado"} | ({"projetado": "Projetado"} if res["tem_orc"] else {})
+    a.altair_chart(_grafico_barras(res["area"], "area", series), width="stretch")
     b.caption("Custo por CF")
-    b.bar_chart(tabela_cf(res, geral).set_index("cf")["valor"])
+    b.altair_chart(_grafico_barras(tabela_cf(res, geral), "cf", {"valor": "Custo"}), width="stretch")
     c.caption("Gasto por curso")
-    c.bar_chart(res["curso"].set_index("curso")["valor"])
+    c.altair_chart(_grafico_barras(res["curso"], "curso", {"valor": "Gasto"}), width="stretch")
+    rodape()
+
+
+def _grafico_barras(df, cat, series):
+    """Barras horizontais da pré-visualização: categorias na ordem da tabela, eixo e dica no formato
+    brasileiro (1.234.567) e cores da FPA. series = {coluna: nome na legenda}."""
+    import altair as alt
+    longo = (df[[cat] + list(series)].melt(id_vars=[cat], var_name="serie", value_name="_v")
+             .rename(columns={"_v": "valor"}))
+    longo["serie"] = longo["serie"].map(series)
+    longo["valor"] = longo["valor"].fillna(0.0)
+    longo["valor_br"] = longo["valor"].map(brl)
+    nomes = list(series.values())
+    cores = [f"#{AZUL_FPA}", f"#{LARANJA_FPA}"][:len(nomes)]
+    eixo_br = "replace(replace(replace(format(datum.value, ',.0f'), ',', '#'), '.', ','), '#', '.')"
+    enc = dict(
+        y=alt.Y(f"{cat}:N", sort=list(df[cat]), title=None, axis=alt.Axis(labelLimit=140)),
+        x=alt.X("valor:Q", title=None, axis=alt.Axis(labelExpr=eixo_br, tickCount=4, grid=True)),
+        color=alt.Color("serie:N", scale=alt.Scale(domain=nomes, range=cores), title=None,
+                        legend=alt.Legend(orient="bottom") if len(nomes) > 1 else None),
+        tooltip=[alt.Tooltip(f"{cat}:N", title=""), alt.Tooltip("serie:N", title=""),
+                 alt.Tooltip("valor_br:N", title="Valor")])
+    if len(nomes) > 1:
+        enc["yOffset"] = alt.YOffset("serie:N", sort=nomes)
+    return (alt.Chart(longo).mark_bar(cornerRadiusEnd=3).encode(**enc)
+            .properties(height=max(220, 28 * len(df) * len(nomes))))
 
 
 def cli(args):
