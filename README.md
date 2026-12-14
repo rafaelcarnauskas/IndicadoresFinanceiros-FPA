@@ -34,6 +34,14 @@ Os arquivos são enviados na **barra lateral**. No celular, abra a barra pelo bo
 
 Exporte do OngSys um relatório financeiro do **aditivo inteiro** (out/25 até o mês atual), para o acumulado ficar completo. Pode ser um arquivo só: o app separa os meses sozinho. Para a Emenda, envie as despesas desde o início do projeto.
 
+### Informar o realizado de um mês anterior
+
+Se não tiver a planilha resumida do mês anterior, inclua na planilha **Orçamento POT** uma coluna com o título **"Realizado mês/ano"** (ex.: "Realizado out/26") e o valor de cada rubrica.
+
+- Não envie o realizado no campo **Estrutura do orçamento POT**: esse campo é só para rubrica e grupo.
+- A fórmula do "Orçamento TOTAL" não deve somar essa coluna. Se somar, o app desconta e avisa.
+- Se o mês também vier no relatório do OngSys ou na planilha resumida, vale o que veio lá.
+
 ### Todo mês
 
 1. Envie o relatório do mês, o mapeamento, os orçamentos, a movimentação e, em **Opções**, a planilha resumida do mês anterior.
@@ -66,7 +74,8 @@ Altere a coluna **Grupo** da planilha de mapeamento. Vale para todos os lançame
 
 | Aviso | O que fazer |
 |---|---|
-| "Faltam dados de X meses do aditivo" | Envie esses relatórios ou a planilha resumida do mês anterior. |
+| "Faltam dados de X meses do aditivo" | Envie esses relatórios ou a planilha resumida do mês anterior, ou preencha a coluna "Realizado mês/ano" no orçamento. |
+| "O 'Orçamento TOTAL' … estava somando a coluna de realizado" | O app já descontou. Corrija a fórmula na planilha. |
 | "Dois arquivos trazem o mesmo mês" / "O arquivo … foi enviado duas vezes" | Envie cada mês uma vez só. |
 | "Não encontrei estas colunas" | O cabeçalho foi alterado ou o arquivo foi para o campo errado. |
 | "… não parece ser uma planilha de mapeamento de rubricas" | Foi enviado outro arquivo (orçamento, relatório) no campo do mapeamento. |

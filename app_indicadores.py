@@ -987,7 +987,8 @@ def _escala(maximo):
 
 def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
     """slides: chaves de SLIDES a incluir (None = todos). As capas de seção entram com "secoes" e se
-    algum slide da seção entrar. Slides que dependem de um arquivo opcional só saem com ele."""
+    algum slide da seção entrar. Slides que dependem de um arquivo opcional só saem com ele.
+    Devolve b"" se nenhum dos slides escolhidos puder ser gerado."""
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.dml.color import RGBColor
@@ -1559,6 +1560,8 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
 
     if slides is not None:
         _filtrar_slides(prs, marcas, set(slides))
+    if not len(prs.slides):
+        return b""
     buf = io.BytesIO()
     prs.save(buf)
     return buf.getvalue()
@@ -1603,6 +1606,11 @@ def _logo_html():
             'alt="Fundação Porta Aberta">')
 
 
+def _md(txt):
+    """Escapa o "$": dois "R$" no mesmo texto viram fórmula no Streamlit."""
+    return str(txt).replace("$", "\\$")
+
+
 def _compacto(v):
     """1023993.35 -> 'R$ 1,02 mi'; 70798.7 -> 'R$ 70,8 mil'."""
     if v is None or pd.isna(v):
@@ -1643,7 +1651,9 @@ def interface():
         [data-testid="stFileUploaderDropzoneInstructions"] span {{ display:none; }}
         [data-testid="stFileUploaderDropzoneInstructions"] > div::after {{
             content:"ou arraste aqui"; color:#6B6B6B; font-size:.85rem; }}
-        @media (max-width: 640px) {{ .fpa-topo {{ gap:1rem; }} .fpa-topo img {{ width:160px; }}
+        [data-testid="stMetricValue"] {{ font-size:1.6rem; }}  /* "R$ 50,3 mil" inteiro no cartão */
+        /* no celular, a barra do topo do Streamlit cobria o logo */
+        @media (max-width: 640px) {{ .block-container {{ padding-top:4.5rem; }} .fpa-topo {{ gap:1rem; }} .fpa-topo img {{ width:160px; }}
                                      .fpa-titulo {{ font-size:1.7rem; }} }}
         </style>""")
     st.html(f"""<div class="fpa-topo">{_logo_html()}<div>
@@ -1761,37 +1771,38 @@ def interface():
     c_b1.download_button("Planilha resumida", xlsx, type="primary", icon=":material/table_chart:", on_click="ignore",
                          width="stretch", file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
                          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    if pptx is not None:
+    if pptx:
         c_b2.download_button("Slides", pptx, type="primary", icon=":material/slideshow:", on_click="ignore",
                              width="stretch", file_name=f"indicadores_slides_{res['mes_key']}.pptx",
                              mime="application/vnd.openxmlformats-officedocument.presentationml.presentation")
     else:
         c_b2.button("Slides", icon=":material/slideshow:", width="stretch", disabled=True,
-                    help="Nenhum slide selecionado em Avançado.")
+                    help="Nenhum slide selecionado em Avançado." if pptx is None else
+                    "Os slides selecionados em Avançado dependem de arquivos opcionais que não foram enviados.")
 
     # indicadores de destaque
     proj = res["projetado_total"]
     tem_proj = pd.notna(proj) and proj > 0
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Despesa realizada", _compacto(res["realizado_total"]), border=True,
-              help=f"POT II, 6 áreas: {brl(res['realizado_total'])}")
+              help=_md(f"POT II, 6 áreas: {brl(res['realizado_total'])}"))
     k2.metric("Despesa projetada", _compacto(proj) if tem_proj else "—", border=True,
-              help=f"Orçamento POT do mês: {brl(proj)}" if tem_proj else "Envie o Orçamento POT.")
+              help=_md(f"Orçamento POT do mês: {brl(proj)}") if tem_proj else "Envie o Orçamento POT.")
     k3.metric("Execução do projetado",
               f"{res['realizado_total'] / proj:.0%}".replace(".", ",") if tem_proj else "—", border=True,
               help="Despesa realizada ÷ projetada no mês." if tem_proj else "Envie o Orçamento POT.")
     k4.metric("Rescisões do mês", _compacto(res["rescisoes"]), border=True,
-              help=f"{brl(res['rescisoes'])} · acumulado {res['periodo_acum']}: {brl(res['rescisoes_acum'])}")
+              help=_md(f"{brl(res['rescisoes'])} · acumulado {res['periodo_acum']}: {brl(res['rescisoes_acum'])}"))
 
     for nota in res["notas"]:
-        st.info(nota.replace("$", "\\$"))  # "$" sem escape vira fórmula no Streamlit
+        st.info(_md(nota))
 
     # avisos que pedem ação (os só informativos ficam de fora)
     avisos = [a for a in res["avisos"] if not a.startswith("Relatórios financeiros com")]
     if not res["tem_mov"]:
         avisos.append("Sem a movimentação detalhada do mês: os slides de FPA próprio e Quebrada Digital "
                       "não foram gerados.")
-    avisos = [a.replace("$", "\\$") for a in avisos]
+    avisos = [_md(a) for a in avisos]
     if avisos:
         st.warning(avisos[0] if len(avisos) == 1 else "\n".join(f"- {a}" for a in avisos),
                    icon=":material/warning:")
@@ -1836,7 +1847,7 @@ def interface():
     with t_verif:
         for nome, ok, det in checks:
             icone = ":green[:material/check_circle:]" if ok else ":orange[:material/error:]"
-            st.markdown(f"{icone} **{nome}** — {det}")
+            st.markdown(f"{icone} **{nome}** — {_md(det)}")
         with st.expander("Detalhes técnicos"):
             v = res["verificacoes"].copy()
             v["valor"] = _valores_verificacao(v)
@@ -1949,8 +1960,12 @@ def _cli_processar(pos, flags, abrir, slides):
     nomes = (f"indicadores_resumo_{res['mes_key']}.xlsx", f"indicadores_slides_{res['mes_key']}.pptx")
     with open(nomes[0], "wb") as f:
         f.write(gerar_xlsx(res))
+    pptx = gerar_pptx(res, slides=slides)
+    if not pptx:
+        print("Gerado:", nomes[0])
+        sys.exit("Erro: os slides escolhidos dependem de arquivos opcionais que não foram enviados.")
     with open(nomes[1], "wb") as f:
-        f.write(gerar_pptx(res, slides=slides))
+        f.write(pptx)
     print("Gerados:", *nomes)
 
 
