@@ -8,7 +8,7 @@ Arquivos (todos .xls/.xlsx, como saem do OngSys ou das planilhas da FPA):
   - Mapeamento de rubricas (obrigatório): uma ou mais planilhas no formato das "Estruturas"
     (Projeto, Rubrica, descrição, Grupo). Com a coluna Projeto, cada projeto usa a sua.
   - Orçamento POT (opcional): projetado do mês, projetado x realizado acumulado, acompanhamento
-    mensal e insumos.
+    mensal e insumos. Pode ter colunas "Realizado out/26" com o realizado de meses anteriores.
   - Movimentação detalhada (opcional): FPA próprio, Quebrada Digital e, se o relatório financeiro
     não trouxer o projeto, a Emenda parlamentar.
   - Orçamento Emenda (opcional): previsto x realizado da Emenda.
@@ -133,6 +133,10 @@ def _norm(s):
 def _num(v):
     x = pd.to_numeric(v, errors="coerce")
     return 0.0 if pd.isna(x) else float(x)
+
+
+def _eh_numero(v) -> bool:
+    return bool(re.fullmatch(r"-?[\d.,]+(e[+-]?\d+)?", str(v).strip().lower()))
 
 
 def _to_dt(v, datemode):
@@ -285,6 +289,12 @@ def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
     if not mapa:
         raise ValueError(f"Não encontrei nenhuma rubrica válida na planilha de mapeamento {nome}. "
                          "Confira as colunas Rubrica e Grupo.")
+    # orçamento ou realizado enviado no lugar da Estrutura: os valores virariam "grupos"
+    if sum(_eh_numero(g) for g in mapa.values()) > len(mapa) / 2:
+        raise ValueError(f"A planilha {nome} tem valores no lugar dos grupos (Pessoal, Materiais...). Ela parece "
+                         "ser um orçamento ou um realizado, não uma Estrutura. Neste campo envie a Estrutura. O "
+                         "realizado de um mês anterior vai em uma coluna 'Realizado mês/ano' (ex.: 'Realizado "
+                         "out/26') dentro da planilha Orçamento POT.")
     return mapa
 
 
@@ -375,6 +385,8 @@ def ler_orcamento(conteudo: bytes, nome: str) -> dict:
     """Lê uma planilha de orçamento (Orçamento POT ou Orçamento Emenda).
 
     Procura o cabeçalho com "Orçamento TOTAL"; as colunas "Orçamento de out/25" etc. viram meses.
+    Colunas "Realizado out/26" são o realizado daquele mês, não orçamento. Se o "Orçamento TOTAL" tiver
+    somado essas colunas, o valor delas é descontado do total.
     Cada linha com código de rubrica vira uma linha do orçamento (o "TOTAL DAS DESPESAS" é ignorado).
     """
     linhas, _ = _ler_linhas(conteudo, nome)
@@ -384,13 +396,29 @@ def ler_orcamento(conteudo: bytes, nome: str) -> dict:
         raise ValueError(f"Não encontrei a coluna 'Orçamento TOTAL' em {nome}. Confira se é a planilha de orçamento.")
     cab = linhas[ini]
     i_tot = next(j for j, c in enumerate(cab) if c is not None and _norm(c) == "orcamento total")
-    meses = {}
+    meses, realizado, ignoradas, avisos = {}, {}, [], []
     for j, c in enumerate(cab):
         m = re.search(r"([a-z]{3})\s*/\s*(\d{2,4})", _norm(c)) if j > i_tot and c is not None else None
         if m and m.group(1) in MES_NUM:
             ano = int(m.group(2))
-            meses[j] = str(pd.Period(year=ano + 2000 if ano < 100 else ano, month=MES_NUM[m.group(1)], freq="M"))
-    regs = []
+            chave = str(pd.Period(year=ano + 2000 if ano < 100 else ano, month=MES_NUM[m.group(1)], freq="M"))
+            titulo = _norm(c)
+            if "realizad" in titulo:
+                destino = realizado
+            elif titulo == m.group(0) or re.search(r"orcament|orcad|previst|projetad", titulo):
+                destino = meses
+            else:
+                ignoradas.append(str(c).strip())
+                continue
+            if chave in destino.values():
+                raise ValueError(f"A planilha {nome} tem duas colunas de "
+                                 f"{'realizado' if destino is realizado else 'orçamento'} para {_rotulo(chave)}. "
+                                 "Deixe só uma.")
+            destino[j] = chave
+    if ignoradas:
+        avisos.append(f"Colunas não usadas em {nome}: {', '.join(ignoradas)}. O app usa só as colunas "
+                      "'Orçamento de mês/ano' e 'Realizado mês/ano'.")
+    regs, regs_real, invalidos, descontado = [], [], [], 0.0
     for l in linhas[ini + 1:]:
         j_cod = next((j for j in range(min(2, len(l))) if _cod(l[j])), None)
         if j_cod is None:
@@ -399,11 +427,34 @@ def ler_orcamento(conteudo: bytes, nome: str) -> dict:
                      if l[j] not in (None, "") and not isinstance(l[j], (int, float))), "")
         reg = {"cod": _cod(l[j_cod]), "desc": desc, "total": _num(l[i_tot]) if i_tot < len(l) else 0.0}
         reg.update({m: (_num(l[j]) if j < len(l) else 0.0) for j, m in meses.items()})
+        reais = {m: (_num(l[j]) if j < len(l) else 0.0) for j, m in realizado.items()}
+        invalidos += [f"{reg['cod']} ({_rotulo(m)})" for j, m in realizado.items()
+                      if j < len(l) and isinstance(l[j], str) and l[j].strip() not in ("", "-") and not _num(l[j])]
+        # a fórmula do total pode ter somado as colunas de realizado: só desconta se a conta fechar
+        orcado, extra = sum(reg[m] for m in meses.values()), sum(reais.values())
+        if extra and abs(reg["total"] - orcado - extra) < 0.01:
+            reg["total"] = orcado
+            descontado += extra
         regs.append(reg)
+        regs_real.append({"cod": reg["cod"], "desc": reg["desc"], **reais})
     if not regs:
         raise ValueError(f"Não encontrei rubricas na planilha de orçamento {nome}.")
-    df = pd.DataFrame(regs)
-    return {"linhas": df, "meses": sorted(meses.values()), "nome": nome}
+    if descontado:
+        avisos.append(f"O 'Orçamento TOTAL' de {nome} estava somando a coluna de realizado ({brl(descontado)}). O app "
+                      "descontou esse valor; corrija também a fórmula na planilha.")
+    if invalidos:
+        avisos.append(f"Valores de realizado que não são números em {nome}, contados como zero: "
+                      f"{', '.join(invalidos)}.")
+    df_real = pd.DataFrame(regs_real)
+    if meses:
+        soma_tot, soma_mes = sum(g["total"] for g in regs), sum(g[m] for g in regs for m in meses.values())
+        if abs(soma_tot - soma_mes) >= 1:
+            avisos.append(f"Em {nome}, o 'Orçamento TOTAL' ({brl(soma_tot)}) não bate com a soma dos meses "
+                          f"({brl(soma_mes)}). O app usou o total; confira a fórmula.")
+    # coluna de realizado ainda em branco não conta como mês com dados
+    meses_real = sorted(m for m in realizado.values() if df_real[m].ne(0).any())
+    return {"linhas": pd.DataFrame(regs), "meses": sorted(meses.values()), "nome": nome,
+            "realizado": df_real, "meses_realizado": meses_real, "avisos": avisos}
 
 
 def ler_historico(conteudo: bytes):
@@ -473,6 +524,16 @@ def _juntar_historico(anterior, novo, meses_pot, meses_mov, meses_emenda):
             .sort_values(["indicador", "mes"]).reset_index(drop=True))
 
 
+def _historico_do_orcamento(orc, meses, mapa, proj):
+    """Valores dos meses informados nas colunas "Realizado mês/ano" do orçamento, no formato do Historico."""
+    d = orc["realizado"].rename(columns={"desc": "rubrica"})
+    d["area"] = _aplicar_mapa(pd.Series([proj] * len(d), index=d.index), d["cod"], mapa)
+    partes = [d[["cod", "rubrica", "area"]].assign(mes=m, valor=d[m], provisao=d["cod"].str.startswith("3."))
+              for m in meses]
+    d = pd.concat(partes, ignore_index=True)
+    return _historico_dos_arquivos(d, None, None), d[(d["area"] == FORA) & (d["valor"] != 0)]
+
+
 def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_anterior=None, info_fin=None,
               mapa_orc=None):
     """Calcula todos os indicadores.
@@ -517,7 +578,39 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
     meses_mov = sorted(mov["mes"].unique()) if mov is not None else []
     meses_em = sorted(emenda["mes"].unique()) if emenda is not None else []
     H = _juntar_historico(historico_anterior, novo, meses_pot, meses_mov, meses_em)
+
+    # meses anteriores informados na planilha de orçamento (colunas "Realizado mês/ano"). Só completam o
+    # que falta: se o mês veio no relatório do OngSys ou na planilha resumida, vale o que veio lá.
+    notas = []
+    if orc_pot is not None:
+        avisos += orc_pot["avisos"]
+        ind = "POT II - despesa 6 áreas"
+        ja_tem = H[H["indicador"] == ind].set_index("mes")["valor"]
+        candidatos = [m for m in orc_pot["meses_realizado"] if m <= mes_key]
+        if candidatos:
+            h_orc, sem_grupo = _historico_do_orcamento(orc_pot, candidatos, mapa, proj_pot)
+            tot_orc = h_orc[h_orc["indicador"] == ind].set_index("mes")["valor"]
+            usar = [m for m in candidatos if m not in ja_tem.index]
+            for m in candidatos:
+                if m in usar:
+                    notas.append(f"Realizado de {_rotulo(m)} lido da planilha de orçamento: {brl(tot_orc[m])}.")
+                elif abs(ja_tem[m] - tot_orc[m]) >= 1:
+                    avisos.append(f"O realizado de {_rotulo(m)} na planilha de orçamento ({brl(tot_orc[m])}) é "
+                                  f"diferente do que veio no relatório ou na planilha resumida ({brl(ja_tem[m])}). "
+                                  "O app usou o segundo.")
+            sem_grupo = sem_grupo[sem_grupo["mes"].isin(usar)]
+            if len(sem_grupo):
+                avisos.append(f"Realizado da planilha de orçamento com rubrica sem grupo ({brl(sem_grupo['valor'].sum())}), "
+                              f"fora das 6 áreas: {', '.join(sorted(set(sem_grupo['cod'])))}.")
+            if usar:
+                H = _juntar_historico(H, h_orc[h_orc["mes"].isin(usar)], usar, [], [])
+    if orc_emenda is not None:
+        avisos += orc_emenda["avisos"]
+        if orc_emenda["meses_realizado"]:
+            avisos.append("As colunas de realizado do orçamento da Emenda não são usadas: o realizado vem da "
+                          "movimentação detalhada ou do relatório financeiro.")
     res["historico"] = H
+    res["notas"] = notas
 
     def hv(ind, meses=None):
         s = H[H["indicador"] == ind]
@@ -577,7 +670,8 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
         if falta:
             avisos.append(f"Faltam dados de {len(falta)} mês(es) do aditivo para o acumulado: "
                           f"{', '.join(_rotulo(m) for m in falta)}. Envie esses relatórios financeiros "
-                          "ou a planilha resumida do mês anterior.")
+                          "ou a planilha resumida do mês anterior, ou preencha a coluna 'Realizado mês/ano' "
+                          "no orçamento.")
         proj_tot = orc_l.groupby("area")["total"].sum()
         ac = pd.DataFrame({"area": AREAS,
                            "projetado": [float(proj_tot.get(a, 0.0)) for a in AREAS],
@@ -1422,7 +1516,9 @@ def interface():
     mapa_arqs = st.file_uploader("Mapeamento de rubricas (uma ou mais Estruturas: Projeto, Rubrica, Grupo)",
                                  type=["csv", "xlsx", "xls"], accept_multiple_files=True)
     orc_arq = st.file_uploader("Orçamento POT (opcional: projetado x realizado, acumulado e insumos)",
-                               type=["xls", "xlsx"])
+                               type=["xls", "xlsx"],
+                               help="Para informar o realizado de um mês anterior, inclua nesta planilha uma coluna "
+                                    "com o título 'Realizado mês/ano', por exemplo 'Realizado out/26'.")
     mapa_orc_arqs = st.file_uploader("Estrutura do orçamento POT (opcional: mapeamento usado no orçamento; "
                                      "se não enviar, usa o mapeamento de rubricas)",
                                      type=["csv", "xlsx", "xls"], accept_multiple_files=True)
@@ -1456,8 +1552,10 @@ def interface():
 
     st.success(f"Mês de referência: {res['mes_extenso']}")
     st.caption(f"Mapeamento de rubricas aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
+    for nota in res["notas"]:
+        st.info(nota.replace("$", "\\$"))  # "$" sem escape vira fórmula no Streamlit
     for aviso in res["avisos"]:
-        st.warning(aviso)
+        st.warning(aviso.replace("$", "\\$"))
     if not res["tem_mov"]:
         st.info("Sem a movimentação detalhada do mês, os slides de FPA próprio e Quebrada Digital não foram gerados.")
     c1, c2 = st.columns(2)
@@ -1523,6 +1621,8 @@ def cli(args):
     v = res["verificacoes"].copy()
     v["valor"] = v["valor"].map(lambda x: f"{x:,.2f}")
     print(v.to_string(index=False))
+    for nota in res["notas"]:
+        print("INFO:", nota)
     for aviso in res["avisos"]:
         print("ATENÇÃO:", aviso)
     nomes = (f"indicadores_resumo_{res['mes_key']}.xlsx", f"indicadores_slides_{res['mes_key']}.pptx")
