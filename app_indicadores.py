@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Indicadores financeiros FPA: relatório financeiro (OngSys) -> planilha resumida + slides.
 
-Fluxo:
-  1. Envie o relatório financeiro exportado do OngSys (.xls ou .xlsx). Pode ser o arquivo do
-     jeito que sai do sistema ou a versão editada pela Nubia (sem mudar o layout).
-  2. Envie a planilha de mapeamento de rubricas (rubrica -> grupo).
-  3. Opcional: envie a movimentação detalhada para os slides de FPA próprio, Quebrada Digital
-     e Emenda parlamentar (o relatório financeiro só traz o POT II).
-  4. Baixe a planilha resumida (.xlsx) e os slides (.pptx). Nada é gravado em disco.
+Arquivos (todos .xls/.xlsx, como saem do OngSys ou das planilhas da FPA):
+  - Relatório(s) financeiro(s) do OngSys (obrigatório). Pode enviar vários meses de uma vez,
+    ou um relatório de um período longo: o app separa por mês. Pode ser o arquivo original ou
+    a versão editada pela Nubia (sem mudar o layout).
+  - Mapeamento de rubricas (obrigatório): uma ou mais planilhas no formato das "Estruturas"
+    (Projeto, Rubrica, descrição, Grupo). Com a coluna Projeto, cada projeto usa a sua.
+  - Orçamento POT (opcional): projetado do mês, projetado x realizado acumulado, acompanhamento
+    mensal e insumos.
+  - Movimentação detalhada (opcional): FPA próprio, Quebrada Digital e, se o relatório financeiro
+    não trouxer o projeto, a Emenda parlamentar.
+  - Orçamento Emenda (opcional): previsto x realizado da Emenda.
+  - Planilha resumida de um mês anterior (opcional): continua as séries e os acumulados.
 
 Como rodar:
   Interface web:    streamlit run app_indicadores.py
-  Linha de comando: python app_indicadores.py relatorio_financeiro.xls --mapa mapa_rubricas.xlsx
-                    opções: --mov movimentacao.xls  --sem-provisoes  --projetado proj.csv
-                            --hist resumo_anterior.xlsx
+  Linha de comando: python app_indicadores.py relatorio1.xls [relatorio2.xls ...] --mapa estrutura.xlsx
+                    opções (podem se repetir): --mapa  --mov  --orcamento  --orc-emenda  --hist
 """
 import io
+import os
 import re
 import sys
 import unicodedata
@@ -30,26 +35,28 @@ import xlrd
 # ----------------------------------------------------------------------------
 AREAS = ["Pessoal", "Materiais", "Administrativas", "Serviços", "Instalações", "Patrimônio"]
 
-# Nomes de grupo da planilha de mapeamento -> nomes usados nas 6 áreas e nos slides.
+# Nomes de grupo das planilhas de mapeamento -> nomes usados nas 6 áreas e nos slides.
+# Qualquer outro grupo (ex.: "-", "Pagto provisão") fica fora das 6 áreas.
 GRUPO_ALIAS = {
     "pessoal": "Pessoal",
+    "material": "Materiais",
     "materiais": "Materiais",
     "administrativo": "Administrativas",
     "administrativas": "Administrativas",
+    "servico": "Serviços",
     "servicos": "Serviços",
+    "instalacao": "Instalações",
     "instalacoes": "Instalações",
     "patrimonio": "Patrimônio",
     "pagto provisao": "Pagto provisão",
     "pagamento de provisao": "Pagto provisão",
 }
+FORA = "Não mapeada"
 
-# O grupo de cada rubrica vem da planilha de mapeamento enviada a cada processamento.
-# Regra das provisões (é a que reproduz o relatório oficial de set/2026):
-#   - provisões (rubricas 3.x) entram na despesa por área: o custo é reconhecido quando
-#     o dinheiro vai para a conta de provisão;
-#   - pagamentos de provisão (grupo "Pagto provisão": férias, 13º, rescisão, custas...)
-#     ficam fora das 6 áreas, senão o mesmo custo seria contado duas vezes;
-#   - o custo por CF não usa provisões e usa os pagamentos.
+# O grupo de cada rubrica vem da planilha de mapeamento: é ela que decide o que entra
+# em cada área (inclusive provisões e pagamentos de provisão). Regras fixas do app:
+#   - o custo por CF não usa provisões (rubricas 3.x);
+#   - rescisões = rubricas com "rescisão" no nome, sem provisões.
 
 # rubricas de insumos por curso (ordem do slide)
 CURSOS = {
@@ -62,6 +69,8 @@ CURSOS = {
     "2.1.01.04.018": "Corte e costura",
     "2.1.01.04.019": "Lavanderia",
 }
+# o comparativo de insumos projetado x realizado também mostra o EPI
+INSUMOS = {**CURSOS, "2.1.01.04.011": "EPI"}
 
 # número do CF no OngSys -> nome no slide
 CF_NOMES = {
@@ -76,6 +85,7 @@ FONTES_FPA = {
     "1.1.01.01.002": "Doações PF",
     "1.1.01.01.007": "Arrecadação Captador",
     "1.1.01.01.009": "NFP",
+    "1.1.01.01.010": "Vitrine Social",
     "1.1.01.03.001": "Aluguéis",
 }
 COD_RENDIMENTO = "1.1.01.02.001"
@@ -86,6 +96,7 @@ QD_CATEGORIAS = {"Pessoal": "RH", "Pagto provisão": "RH", "Administrativas": "A
 MESES_ABR = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
 MESES_EXT = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto",
              "Setembro", "Outubro", "Novembro", "Dezembro"]
+MES_NUM = {m.lower(): i + 1 for i, m in enumerate(MESES_ABR)}
 
 # nome interno -> nome da coluna no relatório financeiro do OngSys
 COLUNAS_FIN = {
@@ -94,6 +105,7 @@ COLUNAS_FIN = {
     "projeto": "PROJETO", "cf": "Centro de Formação", "curso": "Processo Formativo",
     "valor": "VALOR",
 }
+OPCIONAIS_FIN = {"num_projeto": "NUM. PROJETO"}
 # nome interno -> nome da coluna na movimentação detalhada do OngSys
 COLUNAS_MOV = {
     "lanc": "LANÇAMENTO", "tipo": "TIPO", "ident": "IDENTIFICAÇÃO", "data": "DATA PGTO",
@@ -104,6 +116,11 @@ COLUNAS_MOV = {
 # código (id) de rubrica: ex. "2.1.01.01.001" (13 caracteres)
 COD_RUBRICA_RE = re.compile(r"^\d\.\d{1,2}\.\d{2}\.\d{2}\.\d{3}")
 
+# nomes antigos de indicadores no histórico (planilhas geradas por versões anteriores)
+HIST_ALIAS = {"Rescisões (POT II)": "POT II - rescisões",
+              "Receita FPA próprio": "FPA próprio - receita",
+              "Despesa FPA próprio": "FPA próprio - despesa"}
+
 
 # ----------------------------------------------------------------------------
 # Leitura
@@ -111,6 +128,11 @@ COD_RUBRICA_RE = re.compile(r"^\d\.\d{1,2}\.\d{2}\.\d{2}\.\d{3}")
 def _norm(s):
     s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
     return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _num(v):
+    x = pd.to_numeric(v, errors="coerce")
+    return 0.0 if pd.isna(x) else float(x)
 
 
 def _to_dt(v, datemode):
@@ -131,6 +153,17 @@ def _cod(valor) -> str:
     return primeiro if COD_RUBRICA_RE.match(primeiro) else ""
 
 
+def _proj(valor) -> str:
+    """Número do projeto: '1.2.06 - POT2 - PMPS' -> '1.2.06'."""
+    s = str(valor).strip()
+    return "" if s.lower() in ("", "nan", "none") else s.split(" - ", 1)[0].strip()
+
+
+def _rotulo(mes_key: str) -> str:
+    """'2026-09' -> 'Set/26'."""
+    return f"{MESES_ABR[int(mes_key[5:7]) - 1]}/{mes_key[2:4]}"
+
+
 def _ler_linhas(conteudo: bytes, nome_arquivo: str):
     """Linhas da primeira aba do .xls/.xlsx e o datemode (para datas em número do Excel)."""
     if nome_arquivo.lower().endswith(".xls"):
@@ -142,9 +175,10 @@ def _ler_linhas(conteudo: bytes, nome_arquivo: str):
     return [list(r) for r in wb.worksheets[0].iter_rows(values_only=True)], 0
 
 
-def _tabela(linhas, colunas: dict, descricao: str) -> pd.DataFrame:
+def _tabela(linhas, colunas: dict, descricao: str, opcionais=None) -> pd.DataFrame:
     """Acha a linha de cabeçalho (entre as 15 primeiras), confere se todas as colunas
     existem e devolve um DataFrame com os nomes internos."""
+    opcionais = opcionais or {}
     alvo = {_norm(n) for n in colunas.values()}
     ini = next((i for i, l in enumerate(linhas[:15])
                 if alvo <= {_norm(c) for c in l if c is not None}), None)
@@ -155,30 +189,134 @@ def _tabela(linhas, colunas: dict, descricao: str) -> pd.DataFrame:
                          "Confira se o arquivo é o certo e se o cabeçalho não foi alterado.")
     cab = [_norm(c) if c is not None else "" for c in linhas[ini]]
     idx = {k: cab.index(_norm(n)) for k, n in colunas.items()}
+    idx.update({k: cab.index(_norm(n)) for k, n in opcionais.items() if _norm(n) in cab})
     dados = linhas[ini + 1:]
     df = pd.DataFrame({k: [l[i] if i < len(l) else None for l in dados] for k, i in idx.items()})
+    for k in opcionais:
+        if k not in df:
+            df[k] = ""
     df = df.astype(object).where(df.notna(), "")
     # tira linhas vazias e a linha de total (vêm sem número de lançamento)
     return df[df["lanc"].astype(str).str.strip() != ""].copy()
 
 
-def ler_relatorio_financeiro(conteudo: bytes, nome_arquivo: str, mapa_rubricas: dict):
-    """Lê o relatório financeiro do OngSys (original ou editado) e devolve (despesas, info).
+def _atribuir_mes(df: pd.DataFrame, nome: str) -> pd.DataFrame:
+    """Coluna 'mes' (texto AAAA-MM). Se quase todo o arquivo (90%) é de um mês, como num
+    relatório filtrado por mês, o arquivo inteiro vai para esse mês. Se não (relatório de um
+    período longo), cada linha vai para o mês da data de pagamento."""
+    per = df["data"].dt.to_period("M")
+    moda = per.mode()
+    if not len(moda):
+        raise ValueError(f"Não encontrei datas de pagamento em {nome}.")
+    moda = moda.iloc[0]
+    if (per == moda).mean() >= 0.9:
+        df["mes"] = str(moda)
+    else:
+        df["mes"] = per.astype(str).where(per.notna(), str(moda))
+    df["arquivo"] = nome
+    return df
+
+
+def _juntar(partes, descricao):
+    """Junta vários arquivos e impede que dois arquivos tragam o mesmo mês (contaria em dobro).
+    O mesmo lançamento pode aparecer em meses diferentes (parcelas)."""
+    vistos = {}
+    for p in partes:
+        nome = p["arquivo"].iloc[0]
+        for m in p["mes"].unique():
+            if m in vistos and vistos[m] != nome:
+                raise ValueError(f"Dois arquivos de {descricao} trazem {_rotulo(m)}: {vistos[m]} e {nome}. "
+                                 "Envie cada mês uma vez só.")
+            vistos[m] = nome
+    return pd.concat(partes, ignore_index=True)
+
+
+def _aplicar_mapa(proj: pd.Series, cod: pd.Series, mapa: dict) -> pd.Series:
+    """Grupo de cada linha. Se o projeto da linha tem planilha de mapeamento própria, usa só
+    ela; se não, usa o grupo da rubrica nas planilhas enviadas."""
+    com_mapa = {p for p, _ in mapa if p}
+    geral = {}
+    for (p, c), g in mapa.items():
+        if p == "" or c not in geral:
+            geral[c] = g
+    return pd.Series([mapa.get((p, c), FORA) if p in com_mapa else geral.get(c, FORA)
+                      for p, c in zip(proj, cod)], index=cod.index)
+
+
+def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
+    """Lê uma planilha de mapeamento (formato das Estruturas) e devolve {(projeto, rubrica): grupo}.
+
+    Usa as colunas Rubrica e Grupo, e Projeto se existir (descrição é ignorada). Linhas sem
+    código de rubrica válido (ex.: títulos de seção) ou sem grupo são ignoradas.
+    """
+    def abrir(header):
+        if nome.lower().endswith((".xls", ".xlsx")):
+            return pd.read_excel(io.BytesIO(conteudo), dtype=str, header=header)
+        return pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python", dtype=str, header=header)
+
+    d = abrir(0)
+    norm_cols = {_norm(c): c for c in d.columns}
+    col_rub = next((norm_cols[k] for k in norm_cols
+                    if k in ("rubrica", "codigo", "conta", "num. rubrica de receitas e despesas")), None)
+    col_grp = next((norm_cols[k] for k in norm_cols if k in ("grupo", "area", "grupo da despesa")), None)
+    col_proj = next((norm_cols[k] for k in norm_cols if k in ("projeto", "num. projeto")), None)
+    if col_rub is None or col_grp is None:
+        # planilha sem cabeçalho (ex.: Estrutura FPA): descobre as colunas pelo conteúdo
+        d = abrir(None).dropna(how="all")
+        taxa = {c: d[c].dropna().map(lambda v: bool(_cod(v))).mean() if d[c].notna().any() else 0
+                for c in d.columns}
+        col_rub = max(taxa, key=taxa.get)
+        if taxa[col_rub] < 0.5:
+            raise ValueError(f"A planilha de mapeamento {nome} precisa ter as colunas: Rubrica e Grupo.")
+        depois = [c for c in d.columns if c > col_rub and d[c].notna().any()]
+        if not depois:
+            raise ValueError(f"Não encontrei a coluna Grupo na planilha de mapeamento {nome}.")
+        col_grp = depois[-1]
+        antes = [c for c in d.columns if c < col_rub
+                 and d[c].dropna().astype(str).str.match(r"^\d+\.\d+\.\d+$").mean() > 0.5]
+        col_proj = antes[0] if antes else None
+    projs = d[col_proj] if col_proj is not None else pd.Series([""] * len(d), index=d.index)
+    mapa = {}
+    for p, cod, grp in zip(projs, d[col_rub], d[col_grp]):
+        cod = _cod(cod)
+        if not cod or pd.isna(grp) or not str(grp).strip():
+            continue
+        mapa[(_proj(p) if pd.notna(p) else "", cod)] = GRUPO_ALIAS.get(_norm(grp), str(grp).strip())
+    if not mapa:
+        raise ValueError(f"Não encontrei nenhuma rubrica válida na planilha de mapeamento {nome}. "
+                         "Confira as colunas Rubrica e Grupo.")
+    return mapa
+
+
+def ler_mapas(arquivos) -> dict:
+    """arquivos = lista de (conteúdo, nome). Junta as planilhas de mapeamento."""
+    mapa = {}
+    for conteudo, nome in arquivos:
+        mapa.update(ler_mapa_rubricas(conteudo, nome))
+    if not mapa:
+        raise ValueError("Envie a planilha de mapeamento de rubricas (colunas: Rubrica, Grupo).")
+    return mapa
+
+
+def ler_relatorio_financeiro(conteudo: bytes, nome_arquivo: str, mapa: dict):
+    """Lê um relatório financeiro do OngSys (original ou editado) e devolve (despesas, info).
 
     Fica só com as despesas: tira receitas (rendimentos, entradas na conta de provisão,
     descontos) e ajustes bancários (TIPO 'D': IOF, IR sobre rendimento). Os valores de
     despesa vêm negativos no OngSys e são convertidos para positivos.
     """
-    if not mapa_rubricas:
+    if not mapa:
         raise ValueError("Envie a planilha de mapeamento de rubricas (colunas: Rubrica, Grupo).")
     linhas, datemode = _ler_linhas(conteudo, nome_arquivo)
-    df = _tabela(linhas, COLUNAS_FIN, "relatório financeiro")
+    df = _tabela(linhas, COLUNAS_FIN, f"relatório financeiro {nome_arquivo}", OPCIONAIS_FIN)
     for c in ("lanc", "tipo", "ident", "projeto", "cf", "curso", "rubrica"):
         df[c] = df[c].astype(str).str.strip()
     despesa = df["ident"].map(_norm) == "despesa"
     ajuste = df["tipo"].str.upper() == "D"
     info = {"lidas": len(df), "receitas": int((~despesa).sum()), "ajustes": int((despesa & ajuste).sum())}
     df = df[despesa & ~ajuste].copy()
+    if df.empty:
+        raise ValueError(f"Não encontrei nenhuma despesa no relatório financeiro {nome_arquivo}.")
 
     df["valor"] = -pd.to_numeric(df["valor"], errors="coerce").fillna(0.0)
     df["data"] = df["data"].map(lambda v: _to_dt(v, datemode))
@@ -188,22 +326,32 @@ def ler_relatorio_financeiro(conteudo: bytes, nome_arquivo: str, mapa_rubricas: 
     herdado = cod.where(~sem_cod).groupby([df["lanc"], df["cf"]]).transform("first")
     df["cod"] = cod.where(~sem_cod, herdado.fillna(""))
     info["herdadas"] = int((sem_cod & df["cod"].ne("")).sum())
+    df["proj"] = df["num_projeto"].map(_proj)
+    df.loc[df["proj"] == "", "proj"] = df.loc[df["proj"] == "", "projeto"].map(_proj)
     df["cf_num"] = df["cf"].str.split(" - ", n=1).str[0].str.strip()
-    df["area"] = df["cod"].map(mapa_rubricas).fillna("Não mapeada")
+    df["area"] = _aplicar_mapa(df["proj"], df["cod"], mapa)
     df["provisao"] = df["cod"].str.startswith("3.")
-    if df.empty:
-        raise ValueError("Não encontrei nenhuma despesa no relatório financeiro.")
-    return df.reset_index(drop=True), info
+    return _atribuir_mes(df, nome_arquivo).reset_index(drop=True), info
 
 
-def ler_movimentacao(conteudo: bytes, nome_arquivo: str, mapa_rubricas: dict) -> pd.DataFrame:
-    """Lê a movimentação detalhada do OngSys (usada nos slides de FPA próprio,
-    Quebrada Digital e Emenda parlamentar)."""
-    if not mapa_rubricas:
-        raise ValueError("Envie a planilha de mapeamento de rubricas (colunas: Rubrica, Grupo).")
+def ler_relatorios(arquivos, mapa: dict):
+    """arquivos = lista de (conteúdo, nome). Junta os relatórios financeiros."""
+    if not arquivos:
+        raise ValueError("Envie pelo menos um relatório financeiro do OngSys.")
+    partes, info = [], {}
+    for conteudo, nome in arquivos:
+        df, i = ler_relatorio_financeiro(conteudo, nome, mapa)
+        partes.append(df)
+        for k, v in i.items():
+            info[k] = info.get(k, 0) + v
+    return _juntar(partes, "relatório financeiro"), info
+
+
+def ler_movimentacao(conteudo: bytes, nome_arquivo: str, mapa: dict) -> pd.DataFrame:
+    """Lê uma movimentação detalhada do OngSys (usada em FPA próprio, Quebrada Digital e Emenda)."""
     linhas, datemode = _ler_linhas(conteudo, nome_arquivo)
-    df = _tabela(linhas, COLUNAS_MOV, "arquivo de movimentação detalhada")
-    for c in ("tipo", "ident", "projeto", "cf", "rub"):
+    df = _tabela(linhas, COLUNAS_MOV, f"arquivo de movimentação detalhada {nome_arquivo}")
+    for c in ("lanc", "tipo", "ident", "projeto", "cf", "rub"):
         df[c] = df[c].astype(str).str.strip()
     for c in ("bruto", "liq"):
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
@@ -211,59 +359,60 @@ def ler_movimentacao(conteudo: bytes, nome_arquivo: str, mapa_rubricas: dict) ->
     df["cod"] = df["rub"].map(_cod)
     df["rubrica"] = np.where(df["cod"].ne(""), df["rub"].str.slice(13).str.lstrip(" -").str.strip(),
                              df["rub"])
+    df["proj"] = df["projeto"].map(_proj)
     df["cf_num"] = df["cf"].str.split(" - ", n=1).str[0].str.strip()
-    df["area"] = df["cod"].map(mapa_rubricas).fillna("Não mapeada")
-    return df.reset_index(drop=True)
+    df["area"] = _aplicar_mapa(df["proj"], df["cod"], mapa)
+    return _atribuir_mes(df, nome_arquivo).reset_index(drop=True)
 
 
-def ler_projetado(conteudo: bytes, nome: str):
-    """CSV/XLSX com colunas area e projetado."""
-    if nome.lower().endswith((".xls", ".xlsx")):
-        d = pd.read_excel(io.BytesIO(conteudo))
-    else:
-        d = pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python")
-    d.columns = [_norm(c) for c in d.columns]
-    if not {"area", "projetado"} <= set(d.columns):
-        raise ValueError("O arquivo de projetado precisa ter as colunas: area, projetado.")
-    d["area"] = d["area"].astype(str).str.strip()
-    d["projetado"] = pd.to_numeric(d["projetado"], errors="coerce")
-    return d[["area", "projetado"]]
+def ler_movimentacoes(arquivos, mapa: dict):
+    if not arquivos:
+        return None
+    return _juntar([ler_movimentacao(c, n, mapa) for c, n in arquivos], "arquivo de movimentação")
 
 
-def ler_mapa_rubricas(conteudo: bytes, nome: str) -> dict:
-    """Lê a planilha de mapeamento rubrica -> grupo e devolve {codigo: grupo}.
+def ler_orcamento(conteudo: bytes, nome: str) -> dict:
+    """Lê uma planilha de orçamento (Orçamento POT ou Orçamento Emenda).
 
-    Usa as colunas Rubrica e Grupo (Projeto e descrição são ignorados). Linhas sem código
-    de rubrica válido (ex.: títulos de seção) ou sem grupo são ignoradas; essas rubricas
-    aparecem como "Não mapeada" nas pendências.
+    Procura o cabeçalho com "Orçamento TOTAL"; as colunas "Orçamento de out/25" etc. viram meses.
+    Cada linha com código de rubrica vira uma linha do orçamento (o "TOTAL DAS DESPESAS" é ignorado).
     """
-    if nome.lower().endswith((".xls", ".xlsx")):
-        d = pd.read_excel(io.BytesIO(conteudo))
-    else:
-        d = pd.read_csv(io.BytesIO(conteudo), sep=None, engine="python")
-    norm_cols = {_norm(c): c for c in d.columns}
-    col_rub = next((norm_cols[k] for k in norm_cols
-                    if k in ("rubrica", "codigo", "conta", "num. rubrica de receitas e despesas")), None)
-    col_grp = next((norm_cols[k] for k in norm_cols if k in ("grupo", "area", "grupo da despesa")), None)
-    if col_rub is None or col_grp is None:
-        raise ValueError("A planilha de mapeamento precisa ter as colunas: Rubrica e Grupo.")
-    mapa = {}
-    for cod, grp in zip(d[col_rub], d[col_grp]):
-        cod = _cod(cod)
-        if not cod or pd.isna(grp) or not str(grp).strip():
+    linhas, _ = _ler_linhas(conteudo, nome)
+    ini = next((i for i, l in enumerate(linhas[:20])
+                if any(_norm(c) == "orcamento total" for c in l if c is not None)), None)
+    if ini is None:
+        raise ValueError(f"Não encontrei a coluna 'Orçamento TOTAL' em {nome}. Confira se é a planilha de orçamento.")
+    cab = linhas[ini]
+    i_tot = next(j for j, c in enumerate(cab) if c is not None and _norm(c) == "orcamento total")
+    meses = {}
+    for j, c in enumerate(cab):
+        m = re.search(r"([a-z]{3})\s*/\s*(\d{2,4})", _norm(c)) if j > i_tot and c is not None else None
+        if m and m.group(1) in MES_NUM:
+            ano = int(m.group(2))
+            meses[j] = str(pd.Period(year=ano + 2000 if ano < 100 else ano, month=MES_NUM[m.group(1)], freq="M"))
+    regs = []
+    for l in linhas[ini + 1:]:
+        j_cod = next((j for j in range(min(2, len(l))) if _cod(l[j])), None)
+        if j_cod is None:
             continue
-        mapa[cod] = GRUPO_ALIAS.get(_norm(grp), str(grp).strip())
-    if not mapa:
-        raise ValueError("Não encontrei nenhuma rubrica válida na planilha de mapeamento. "
-                         "Confira as colunas Rubrica e Grupo.")
-    return mapa
+        desc = next((str(l[j]).strip() for j in range(j_cod + 1, i_tot)
+                     if l[j] not in (None, "") and not isinstance(l[j], (int, float))), "")
+        reg = {"cod": _cod(l[j_cod]), "desc": desc, "total": _num(l[i_tot]) if i_tot < len(l) else 0.0}
+        reg.update({m: (_num(l[j]) if j < len(l) else 0.0) for j, m in meses.items()})
+        regs.append(reg)
+    if not regs:
+        raise ValueError(f"Não encontrei rubricas na planilha de orçamento {nome}.")
+    df = pd.DataFrame(regs)
+    return {"linhas": df, "meses": sorted(meses.values()), "nome": nome}
 
 
 def ler_historico(conteudo: bytes):
     try:
-        h = pd.read_excel(io.BytesIO(conteudo), sheet_name="Historico")
+        h = pd.read_excel(io.BytesIO(conteudo), sheet_name="Historico", dtype={"mes": str})
         h.columns = [_norm(c) for c in h.columns]
         h["valor"] = pd.to_numeric(h["valor"], errors="coerce")
+        h["mes"] = h["mes"].astype(str).str[:7]
+        h["indicador"] = h["indicador"].replace(HIST_ALIAS)
         return h[["mes", "indicador", "valor"]].dropna()
     except Exception:
         raise ValueError("Não achei a aba 'Historico' nessa planilha. Use a planilha resumida gerada aqui.")
@@ -276,39 +425,119 @@ def _soma(df, col):
     return float(df[col].sum())
 
 
-def _mes(datas):
-    periodo = datas.dt.to_period("M").dropna()
-    return periodo.mode().iloc[0] if len(periodo) else pd.Period(datetime.now(), "M")
-
-
 def _resc(df):
     return df["rubrica"].str.upper().str.contains("RESCIS")
 
 
-def processar(fin, mov=None, incluir_provisoes=True, projetado=None, historico_anterior=None,
-              info_fin=None):
-    """Calcula todos os indicadores. fin = despesas do relatório financeiro (POT);
-    mov = movimentação detalhada (opcional, para FPA próprio, Quebrada Digital e Emenda)."""
-    res = {"tem_mov": mov is not None, "incluir_provisoes": incluir_provisoes}
+def _area_tot(df, col="valor"):
+    s = df[df["area"].isin(AREAS)].groupby("area")[col].sum()
+    return s.reindex(AREAS).fillna(0.0)
+
+
+def _historico_dos_arquivos(pot, mov, emenda):
+    """Valores de cada mês presente nos arquivos enviados (vão para a aba Historico)."""
+    regs = []
+    for m, g in pot.groupby("mes"):
+        a = _area_tot(g)
+        regs += [(m, f"POT II - área - {ar}", v) for ar, v in a.items()]
+        regs.append((m, "POT II - despesa 6 áreas", float(a.sum())))
+        sp = g[~g["provisao"]]
+        regs.append((m, "POT II - rescisões", _soma(sp[_resc(sp)], "valor")))
+        ins = sp[sp["cod"].isin(INSUMOS)].groupby("cod")["valor"].sum()
+        regs += [(m, f"POT II - insumo - {n}", float(ins.get(c, 0.0))) for c, n in INSUMOS.items()]
+    if mov is not None:
+        up = mov["projeto"].str.upper()
+        fpa = mov[up.str.contains("FPA PR") & (mov["ident"] != "TRANSF") & (mov["ident"] != "D")]
+        for m, g in fpa.groupby("mes"):
+            rec = g[(g["tipo"] == "Receita") & (g["cod"] != COD_RENDIMENTO)]
+            regs.append((m, "FPA próprio - receita", _soma(rec[rec["bruto"] > 0], "bruto")))
+            regs.append((m, "FPA próprio - despesa",
+                         _soma(g[(g["tipo"] == "Despesa") & g["cod"].str.startswith("2")], "bruto")))
+    if emenda is not None:
+        for (m, c), v in emenda.groupby(["mes", "cod"])["valor"].sum().items():
+            regs.append((m, f"Emenda - {c}", float(v)))
+    return pd.DataFrame(regs, columns=["mes", "indicador", "valor"])
+
+
+def _juntar_historico(anterior, novo, meses_pot, meses_mov, meses_emenda):
+    """Os meses que vieram nos arquivos substituem o que havia na planilha anterior."""
+    if anterior is None or not len(anterior):
+        h = novo
+    else:
+        a = anterior.copy()
+        fora = ((a["mes"].isin(meses_pot) & a["indicador"].str.startswith("POT II"))
+                | (a["mes"].isin(meses_mov) & a["indicador"].str.startswith("FPA próprio"))
+                | (a["mes"].isin(meses_emenda) & a["indicador"].str.startswith("Emenda")))
+        h = pd.concat([a[~fora], novo])
+    return (h.drop_duplicates(["mes", "indicador"], keep="last")
+            .sort_values(["indicador", "mes"]).reset_index(drop=True))
+
+
+def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_anterior=None, info_fin=None,
+              mapa_orc=None):
+    """Calcula todos os indicadores.
+    fin = despesas dos relatórios financeiros; mov = movimentação detalhada (opcional);
+    orc_pot / orc_emenda = planilhas de orçamento (opcionais);
+    mapa_orc = mapeamento usado no orçamento (ex.: Estrutura POT); se não vier, usa o mesmo do realizado."""
     info_fin = info_fin or {}
-    pot = fin[fin["projeto"].str.upper().str.contains("POT")]
+    mapa_orc = mapa_orc or mapa
+    avisos = []
+    up_fin = fin["projeto"].str.upper()
+    pot = fin[up_fin.str.contains("POT")]
     if pot.empty:
         raise ValueError("O relatório financeiro não tem linhas do projeto POT.")
-    mes = _mes(pot["data"])
-    res["mes_key"] = str(mes)
-    res["mes_label"] = f"{MESES_ABR[mes.month - 1]}/{str(mes.year)[2:]}"
-    res["mes_extenso"] = f"{MESES_EXT[mes.month - 1]} de {mes.year}"
+    mes_key = max(pot["mes"])
+    mes = pd.Period(mes_key, "M")
+    res = {"mes_key": mes_key, "mes_label": _rotulo(mes_key),
+           "mes_extenso": f"{MESES_EXT[mes.month - 1]} de {mes.year}"}
+    meses_pot = sorted(pot["mes"].unique())
+    if len(meses_pot) > 1:
+        avisos.append(f"Relatórios financeiros com {len(meses_pot)} meses ({', '.join(_rotulo(m) for m in meses_pot)}). "
+                      f"Os slides do mês usam {res['mes_label']}; os outros meses entram nas séries e acumulados.")
+    pot_mes = pot[pot["mes"] == mes_key]
+    sem_prov = pot_mes[~pot_mes["provisao"]]
+    proj_pot = pot_mes["proj"].mode().iloc[0] if pot_mes["proj"].ne("").any() else ""
 
-    sem_prov = pot[~pot["provisao"]]
-    base_area = pot if incluir_provisoes else sem_prov
+    # Emenda: do relatório financeiro, se ele trouxer o projeto; se não, da movimentação
+    emenda = None
+    em_fin = fin[up_fin.str.contains("EMENDA") & fin["cod"].str.startswith("2")]
+    if len(em_fin):
+        emenda = em_fin[["mes", "cod", "rubrica", "valor"]].copy()
+        res["emenda_fonte"] = "relatório financeiro"
+    elif mov is not None:
+        um = mov["projeto"].str.upper()
+        em = mov[um.str.contains("EMENDA") & (mov["tipo"] == "Despesa") & (mov["ident"] != "D")
+                 & mov["cod"].str.startswith("2")]
+        if len(em):
+            emenda = em[["mes", "cod", "rubrica"]].assign(valor=em["bruto"])
+            res["emenda_fonte"] = "movimentação detalhada"
 
-    # 1) despesa por área: só as 6 áreas (o grupo "Pagto provisão" fica de fora)
-    real = (base_area[base_area["area"].isin(AREAS)].groupby("area")["valor"].sum()
-            .reindex(AREAS).fillna(0.0))
-    tab_area = pd.DataFrame({"area": AREAS, "realizado": real.values})
+    # histórico: planilha anterior + todos os meses dos arquivos
+    novo = _historico_dos_arquivos(pot, mov, emenda)
+    meses_mov = sorted(mov["mes"].unique()) if mov is not None else []
+    meses_em = sorted(emenda["mes"].unique()) if emenda is not None else []
+    H = _juntar_historico(historico_anterior, novo, meses_pot, meses_mov, meses_em)
+    res["historico"] = H
+
+    def hv(ind, meses=None):
+        s = H[H["indicador"] == ind]
+        if meses is not None:
+            s = s[s["mes"].isin(meses)]
+        return float(s["valor"].sum())
+
+    # 1) despesa por área no mês (as 6 áreas da planilha de mapeamento)
+    tab_area = pd.DataFrame({"area": AREAS, "realizado": _area_tot(pot_mes).values})
     tab_area["projetado"] = np.nan
-    if projetado is not None and len(projetado):
-        tab_area["projetado"] = tab_area["area"].map(projetado.set_index("area")["projetado"])
+    orc_l = None
+    if orc_pot is not None:
+        orc_l = orc_pot["linhas"].copy()
+        orc_l["area"] = _aplicar_mapa(pd.Series([proj_pot] * len(orc_l), index=orc_l.index), orc_l["cod"],
+                                      mapa_orc)
+        if mes_key in orc_l.columns:
+            tab_area["projetado"] = tab_area["area"].map(orc_l.groupby("area")[mes_key].sum()).fillna(0.0)
+        else:
+            avisos.append(f"O orçamento {orc_pot['nome']} não tem a coluna de {res['mes_label']}: "
+                          "sem projetado do mês.")
     tab_area["pct_realizado"] = np.where(tab_area["projetado"] > 0,
                                          tab_area["realizado"] / tab_area["projetado"], np.nan)
     res["area"] = tab_area
@@ -316,40 +545,77 @@ def processar(fin, mov=None, incluir_provisoes=True, projetado=None, historico_a
     res["projetado_total"] = (float(tab_area["projetado"].sum())
                               if tab_area["projetado"].notna().any() else np.nan)
 
-    # 2) custo por CF: sem provisões, com pagamentos de provisão
+    # 2) custo por CF: sem provisões
     cf = sem_prov.assign(cf_nome=sem_prov["cf_num"].map(CF_NOMES).fillna(sem_prov["cf"]))
     tot_cf = cf.groupby("cf_nome")["valor"].sum()
     res["cf_geral"] = float(tot_cf.get("Geral", 0.0))
     res["cf_tabela"] = tot_cf
 
-    # 3) gasto por curso (rubricas de insumos)
+    # 3) gasto por curso no mês (rubricas de insumos)
     cur = sem_prov[sem_prov["cod"].isin(CURSOS)].groupby("cod")["valor"].sum()
     res["curso"] = pd.DataFrame({"curso": list(CURSOS.values()),
                                  "valor": [float(cur.get(c, 0.0)) for c in CURSOS]})
 
     # 4) rescisões e proporção de gastos com RH
     rescisoes = _soma(sem_prov[_resc(sem_prov)], "valor")
-    resc_em_pessoal = _soma(base_area[(base_area["area"] == "Pessoal") & _resc(base_area)], "valor")
+    resc_em_pessoal = _soma(pot_mes[(pot_mes["area"] == "Pessoal") & _resc(pot_mes)], "valor")
     res["rescisoes"] = rescisoes
     res["demais_rh"] = float(tab_area.loc[tab_area["area"] == "Pessoal", "realizado"].iloc[0]
                              - resc_em_pessoal)
 
-    # 5 a 7) projetos que só estão na movimentação detalhada
+    # 5) acumulado do aditivo (precisa do Orçamento POT)
+    meses_com_dados = sorted(H.loc[H["indicador"] == "POT II - despesa 6 áreas", "mes"].unique())
+    res["tem_orc"] = orc_l is not None
+    res["orc_pendencias"] = pd.DataFrame(columns=["cod", "desc", "total"])
+    if orc_l is not None:
+        janela = [m for m in orc_pot["meses"] if m <= mes_key] or meses_com_dados
+        com = [m for m in janela if m in meses_com_dados]
+        falta = [m for m in janela if m not in meses_com_dados]
+        res["meses_aditivo"] = janela
+        res["meses_sem_dados"] = falta
+        res["n_mes_aditivo"] = janela.index(mes_key) + 1 if mes_key in janela else None
+        if falta:
+            avisos.append(f"Faltam dados de {len(falta)} mês(es) do aditivo para o acumulado: "
+                          f"{', '.join(_rotulo(m) for m in falta)}. Envie esses relatórios financeiros "
+                          "ou a planilha resumida do mês anterior.")
+        proj_tot = orc_l.groupby("area")["total"].sum()
+        ac = pd.DataFrame({"area": AREAS,
+                           "projetado": [float(proj_tot.get(a, 0.0)) for a in AREAS],
+                           "realizado": [hv(f"POT II - área - {a}", com) for a in AREAS]})
+        ac["pct_realizado"] = np.where(ac["projetado"] > 0, ac["realizado"] / ac["projetado"], np.nan)
+        res["acumulado"] = ac
+        total_proj = float(ac["projetado"].sum())
+        mensal = pd.DataFrame({"mes": com, "despesa": [hv("POT II - despesa 6 áreas", [m]) for m in com]})
+        mensal["saldo"] = total_proj - mensal["despesa"].cumsum()
+        res["mensal"] = mensal
+        ins = pd.DataFrame({"insumo": list(INSUMOS.values()),
+                            "projetado": [float(orc_l.loc[orc_l["cod"] == c, "total"].sum()) for c in INSUMOS],
+                            "realizado": [hv(f"POT II - insumo - {n}", com) for n in INSUMOS.values()]})
+        ins["pct_realizado"] = np.where(ins["projetado"] > 0, ins["realizado"] / ins["projetado"], np.nan)
+        res["insumos"] = ins
+        res["rescisoes_acum"] = hv("POT II - rescisões", janela)
+        res["periodo_acum"] = f"{_rotulo(janela[0])} a {_rotulo(janela[-1])}" if janela else ""
+        pend = orc_l[(orc_l["area"] == FORA) & (orc_l["total"] != 0)]
+        res["orc_pendencias"] = pend[["cod", "desc", "total"]].reset_index(drop=True)
+        res["orc_fora"] = float(orc_l.loc[~orc_l["area"].isin(AREAS) & (orc_l["area"] != FORA), "total"].sum())
+        res["orc_total_arquivo"] = float(orc_l["total"].sum())
+    else:
+        meses_r = sorted(H.loc[H["indicador"] == "POT II - rescisões", "mes"].unique())
+        res["rescisoes_acum"] = hv("POT II - rescisões")
+        res["periodo_acum"] = f"{_rotulo(meses_r[0])} a {_rotulo(meses_r[-1])}" if meses_r else ""
+
+    # 6 e 7) FPA próprio e Quebrada Digital (movimentação do mês de referência)
     res["fpa_fontes"] = pd.Series(dtype=float)
     res["fpa_receita"] = res["fpa_despesa"] = res["fpa_rendimentos"] = res["qd_receita"] = 0.0
-    res["emenda"] = pd.Series(dtype=float)
-    res["emenda_bolsas"] = 0
     res["qd"] = pd.Series(dtype=float)
-    res["aviso_mes"] = ""
-    if mov is not None:
-        mes_mov = _mes(mov["data"])
-        if mes_mov != mes:
-            res["aviso_mes"] = (f"A movimentação detalhada é de {MESES_EXT[mes_mov.month - 1]}/{mes_mov.year}, "
-                                f"mas o relatório financeiro é de {res['mes_extenso']}.")
-        up = mov["projeto"].str.upper()
-
-        # 5) FPA próprio
-        fpa = mov[up.str.contains("FPA PR") & (mov["ident"] != "TRANSF") & (mov["ident"] != "D")]
+    mov_mes = mov[mov["mes"] == mes_key] if mov is not None else None
+    res["tem_mov"] = mov_mes is not None and len(mov_mes) > 0
+    if mov is not None and not res["tem_mov"]:
+        avisos.append(f"A movimentação detalhada não tem {res['mes_label']}: slides de FPA próprio e "
+                      "Quebrada Digital não foram gerados.")
+    if res["tem_mov"]:
+        up = mov_mes["projeto"].str.upper()
+        fpa = mov_mes[up.str.contains("FPA PR") & (mov_mes["ident"] != "TRANSF") & (mov_mes["ident"] != "D")]
         rec = fpa[(fpa["tipo"] == "Receita") & (fpa["cod"] != COD_RENDIMENTO)]
         fontes = rec.groupby(rec["cod"].map(FONTES_FPA).fillna("Outras receitas"))["bruto"].sum()
         fontes = fontes[fontes > 0].sort_values(ascending=False)
@@ -357,16 +623,8 @@ def processar(fin, mov=None, incluir_provisoes=True, projetado=None, historico_a
         res["fpa_receita"] = float(fontes.sum())
         res["fpa_rendimentos"] = _soma(fpa[(fpa["tipo"] == "Receita") & (fpa["cod"] == COD_RENDIMENTO)], "bruto")
         res["fpa_despesa"] = _soma(fpa[(fpa["tipo"] == "Despesa") & fpa["cod"].str.startswith("2")], "bruto")
-
-        # 6) Emenda parlamentar
-        em = mov[up.str.contains("EMENDA") & (mov["tipo"] == "Despesa") & (mov["ident"] != "D")
-                 & mov["cod"].str.startswith("2")]
-        res["emenda"] = em.groupby("rubrica")["bruto"].sum().sort_values(ascending=False)
-        res["emenda_bolsas"] = int(em["rubrica"].str.upper().str.contains("BOLSA").sum())
-
-        # 7) Quebrada Digital (CF Geraldo Spínola, projeto FPA próprio)
-        qd_base = mov[(mov["cf_num"] == "10") & up.str.contains("FPA PR")
-                      & (mov["ident"] != "D") & (mov["ident"] != "TRANSF")]
+        qd_base = mov_mes[(mov_mes["cf_num"] == "10") & up.str.contains("FPA PR")
+                          & (mov_mes["ident"] != "D") & (mov_mes["ident"] != "TRANSF")]
         qd = qd_base[(qd_base["tipo"] == "Despesa") & qd_base["cod"].str.startswith("2")]
         cats = ["RH", "Administrativo", "Serviços", "Materiais", "Outros"]
         qd_tot = (qd.groupby(qd["area"].map(QD_CATEGORIAS).fillna("Outros"))["bruto"].sum()
@@ -375,47 +633,78 @@ def processar(fin, mov=None, incluir_provisoes=True, projetado=None, historico_a
         res["qd_receita"] = _soma(qd_base[(qd_base["tipo"] == "Receita")
                                           & (qd_base["cod"] != COD_RENDIMENTO)], "bruto")
 
-    # 8) histórico para as séries (acumula com a planilha do mês anterior, se enviada)
-    linhas_hist = [(res["mes_key"], "Rescisões (POT II)", rescisoes)]
-    if mov is not None:
-        linhas_hist += [(res["mes_key"], "Receita FPA próprio", res["fpa_receita"]),
-                        (res["mes_key"], "Despesa FPA próprio", res["fpa_despesa"])]
-    atual = pd.DataFrame(linhas_hist, columns=["mes", "indicador", "valor"])
-    if historico_anterior is not None and len(historico_anterior):
-        atual = pd.concat([historico_anterior[["mes", "indicador", "valor"]], atual])
-    res["historico"] = (atual.drop_duplicates(["mes", "indicador"], keep="last")
-                        .sort_values(["indicador", "mes"]).reset_index(drop=True))
+    # 8) Emenda parlamentar
+    res["tem_emenda"] = emenda is not None or orc_emenda is not None
+    res["emenda"] = pd.Series(dtype=float)
+    res["emenda_bolsas"] = 0
+    res["emenda_tab"] = None
+    nomes = {}
+    if emenda is not None:
+        em_mes = emenda[emenda["mes"] == mes_key]
+        res["emenda"] = em_mes.groupby("rubrica")["valor"].sum().sort_values(ascending=False)
+        res["emenda_bolsas"] = int(em_mes["rubrica"].str.upper().str.contains("BOLSA").sum())
+        nomes = emenda.groupby("cod")["rubrica"].first().to_dict()
+    if orc_emenda is not None:
+        eo = orc_emenda["linhas"]
+        prev = eo.groupby("cod")["total"].sum()
+        real = {c[len("Emenda - "):]: v for c, v in
+                H[H["indicador"].str.startswith("Emenda - ")].groupby("indicador")["valor"].sum().items()}
+        cods = [c for c in prev.index if prev[c] > 0] + [c for c, v in real.items() if v > 0 and prev.get(c, 0) <= 0]
+        desc = eo.groupby("cod")["desc"].first().to_dict()
+        tab = pd.DataFrame({"cod": cods,
+                            "rubrica": [desc.get(c) or nomes.get(c, c) for c in cods],
+                            "previsto": [float(prev.get(c, 0.0)) for c in cods],
+                            "realizado": [float(real.get(c, 0.0)) for c in cods]})
+        tab["pct_realizado"] = np.where(tab["previsto"] > 0, tab["realizado"] / tab["previsto"], np.nan)
+        res["emenda_tab"] = tab
+        res["emenda_aporte"] = float(prev.sum())
+        res["emenda_realizado"] = float(sum(real.values()))
+        meses_e = sorted(H.loc[H["indicador"].str.startswith("Emenda - "), "mes"].unique())
+        res["emenda_meses"] = meses_e
+        if emenda is None and not meses_e:
+            avisos.append("Orçamento da Emenda enviado, mas não há despesas da Emenda nos arquivos "
+                          "(envie a movimentação detalhada ou o relatório financeiro do projeto).")
 
     # 9) verificações (para conferir antes de usar)
-    prov_val = _soma(pot[pot["provisao"]], "valor")
-    pagto_prov = _soma(pot[pot["area"] == "Pagto provisão"], "valor")
-    nao_map = pot[pot["area"] == "Não mapeada"]
+    pagto_prov = _soma(pot_mes[pot_mes["area"] == "Pagto provisão"], "valor")
+    nao_map = pot_mes[pot_mes["area"] == FORA]
+    fora_areas = pot_mes[~pot_mes["area"].isin(AREAS) & (pot_mes["area"] != FORA)]
     res["nao_mapeadas"] = (nao_map.groupby(["cod", "rubrica"])["valor"].sum().reset_index()
                            if len(nao_map) else pd.DataFrame(columns=["cod", "rubrica", "valor"]))
     verif = [
-        ("Linhas lidas no relatório financeiro", info_fin.get("lidas", len(fin)), ""),
+        ("Linhas lidas nos relatórios financeiros", info_fin.get("lidas", len(fin)), ""),
         ("Linhas de receita retiradas", info_fin.get("receitas", 0),
          "Rendimentos, entradas na conta de provisão e descontos não são despesa."),
         ("Ajustes bancários retirados (linhas)", info_fin.get("ajustes", 0), "IOF e IR sobre rendimento."),
-        ("Linhas de juros sem rubrica", info_fin.get("herdadas", 0),
-         "Receberam a rubrica do próprio lançamento."),
-        ("Linhas de despesa do POT II", len(pot), ""),
-        ("Despesa POT II no relatório (tudo)", _soma(pot, "valor"), ""),
-        ("Provisões (rubricas 3.x)", prov_val,
-         ("Entram na despesa por área." if incluir_provisoes else "Fora da despesa por área.")
-         + " Nunca entram no custo por CF."),
-        ("Pagamento de provisão (férias, 13º, rescisões, custas)", pagto_prov,
-         "Fora das 6 áreas; entra no custo por CF e nas rescisões. Se ficar zerado, confira se a "
-         "planilha de mapeamento marca essas rubricas com o grupo 'Pagto provisão'."),
+        ("Linhas de juros sem rubrica", info_fin.get("herdadas", 0), "Receberam a rubrica do próprio lançamento."),
+        (f"Linhas de despesa do POT II em {res['mes_label']}", len(pot_mes), ""),
+        (f"Despesa POT II em {res['mes_label']} (tudo)", _soma(pot_mes, "valor"), ""),
+        ("Provisões (rubricas 3.x)", _soma(pot_mes[pot_mes["provisao"]], "valor"),
+         "Entram nas 6 áreas só se a planilha de mapeamento der um grupo a elas. Nunca entram no custo por CF."),
+        ("Pagamento de provisão (grupo 'Pagto provisão')", pagto_prov, "Fora das 6 áreas; entra no custo por CF."),
+        ("Despesas em grupos fora das 6 áreas", _soma(fora_areas, "valor"),
+         "Grupos como '-' ou 'Pagto provisão' na planilha de mapeamento."),
         ("Despesa realizada nas 6 áreas", res["realizado_total"], ""),
         ("Despesas com rubrica sem grupo no mapa", float(nao_map["valor"].sum()),
          "Ver aba Pendencias; entram só no custo por CF."),
         ("Rescisões do mês", rescisoes, "Rubricas com 'rescisão' no nome."),
         ("CF '1 - GERAL' (rateio pendente)", res["cf_geral"], ""),
     ]
-    if mov is not None:
+    if orc_l is not None:
+        verif += [
+            ("Projetado do mês (6 áreas)", res["projetado_total"] if pd.notna(res["projetado_total"]) else 0.0,
+             f"Coluna {res['mes_label']} do orçamento."),
+            ("Orçamento total do arquivo", res["orc_total_arquivo"], orc_pot["nome"]),
+            ("Orçamento em grupos fora das 6 áreas", res["orc_fora"], "Grupos como '-' ou 'Pagto provisão'."),
+            ("Orçamento com rubrica sem grupo no mapa", float(res["orc_pendencias"]["total"].sum()),
+             "Ver aba Pendencias_orcamento; fica fora do projetado."),
+            ("Meses do aditivo com dados", len(res["meses_aditivo"]) - len(res["meses_sem_dados"]),
+             f"de {len(res['meses_aditivo'])} meses"),
+        ]
+    if res["tem_mov"]:
         verif.append(("Rendimentos FPA próprio (fora da receita)", res["fpa_rendimentos"], ""))
     res["verificacoes"] = pd.DataFrame(verif, columns=["item", "valor", "observação"])
+    res["avisos"] = avisos
     return res
 
 
@@ -437,31 +726,48 @@ def tabela_cf(res, somar_geral_em_glicerio=True):
 def gerar_xlsx(res, somar_geral_em_glicerio=True) -> bytes:
     cf = tabela_cf(res, somar_geral_em_glicerio)
     resumo = [("POT II", "Despesa realizada (6 áreas)", res["realizado_total"])]
+    if pd.notna(res["projetado_total"]):
+        resumo.append(("POT II", "Despesa projetada (6 áreas)", res["projetado_total"]))
     resumo += [("POT II", f"Despesa realizada: {r.area}", r.realizado) for r in res["area"].itertuples()]
     resumo += [("POT II", f"Custo por CF: {r.cf}", r.valor) for r in cf.itertuples()]
     resumo += [("POT II", f"Gasto por curso: {r.curso}", r.valor) for r in res["curso"].itertuples()]
     resumo += [("POT II", "Rescisões do mês", res["rescisoes"]),
-               ("POT II", "Demais gastos com RH", res["demais_rh"])]
-    abas = {}
+               ("POT II", "Demais gastos com RH", res["demais_rh"]),
+               ("POT II", f"Rescisões acumuladas ({res['periodo_acum']})", res["rescisoes_acum"])]
+    if res["tem_orc"]:
+        resumo += [("POT II", f"Acumulado realizado: {r.area}", r.realizado) for r in res["acumulado"].itertuples()]
     if res["tem_mov"]:
         resumo += [("FPA próprio", "Receita do mês", res["fpa_receita"]),
                    ("FPA próprio", "Despesa do mês", res["fpa_despesa"]),
-                   ("Quebrada Digital", "Receita destinada ao CF", res["qd_receita"]),
-                   ("Emenda parlamentar", "Bolsas pagas (lançamentos)", res["emenda_bolsas"])]
+                   ("Quebrada Digital", "Receita destinada ao CF", res["qd_receita"])]
         resumo += [("FPA próprio", f"Receita: {k}", v) for k, v in res["fpa_fontes"].items()]
         resumo += [("Quebrada Digital", f"Gasto: {k}", v) for k, v in res["qd"].items()]
-        resumo += [("Emenda parlamentar", f"Despesa: {k}", v) for k, v in res["emenda"].items()]
-    abas["Resumo"] = pd.DataFrame(resumo, columns=["indicador", "item", res["mes_label"]])
-    abas["POT_por_area"] = res["area"]
+    if res["tem_emenda"]:
+        resumo.append(("Emenda parlamentar", "Bolsas pagas no mês (lançamentos)", res["emenda_bolsas"]))
+        resumo += [("Emenda parlamentar", f"Despesa do mês: {k}", v) for k, v in res["emenda"].items()]
+        if res["emenda_tab"] is not None:
+            resumo += [("Emenda parlamentar", "Aporte do projeto", res["emenda_aporte"]),
+                       ("Emenda parlamentar", "Realizado acumulado", res["emenda_realizado"])]
+    abas = {"Resumo": pd.DataFrame(resumo, columns=["indicador", "item", res["mes_label"]]),
+            "POT_por_area": res["area"]}
+    if res["tem_orc"]:
+        abas["POT_acumulado"] = res["acumulado"]
+        abas["POT_mensal"] = res["mensal"].assign(mes=res["mensal"]["mes"].map(_rotulo))
+        abas["Insumos_acumulado"] = res["insumos"]
     abas["POT_por_CF"] = cf
     abas["POT_por_curso"] = res["curso"]
     if res["tem_mov"]:
         abas["FPA_receitas"] = res["fpa_fontes"].rename_axis("fonte").rename("valor").reset_index()
-        abas["Emenda"] = res["emenda"].rename_axis("rubrica").rename("valor").reset_index()
         abas["Quebrada_Digital"] = res["qd"].rename_axis("categoria").rename("valor").reset_index()
+    if res["tem_emenda"]:
+        abas["Emenda_mes"] = res["emenda"].rename_axis("rubrica").rename("valor").reset_index()
+        if res["emenda_tab"] is not None:
+            abas["Emenda_acumulado"] = res["emenda_tab"]
     abas["Historico"] = res["historico"]
     abas["Verificacoes"] = res["verificacoes"]
     abas["Pendencias"] = res["nao_mapeadas"]
+    if res["tem_orc"]:
+        abas["Pendencias_orcamento"] = res["orc_pendencias"]
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
@@ -482,9 +788,34 @@ def gerar_xlsx(res, somar_geral_em_glicerio=True) -> bytes:
 
 
 # ----------------------------------------------------------------------------
-# Slides (.pptx) com gráficos nativos, editáveis no PowerPoint e importáveis no Canva
+# Slides (.pptx), importáveis no Canva. As barras são desenhadas com formas de ponta arredondada
+# (o gráfico nativo do PowerPoint não arredonda barras); o gráfico de linha é nativo.
+# Visual igual ao deck de setembro/2026 feito no Canva: fonte Poppins, fundo creme,
+# títulos laranja, capas de seção com faixa azul e logo da Fundação Porta Aberta.
+# As posições (em polegadas) são as do deck do Canva, slide de 13,333 x 7,5.
 # ----------------------------------------------------------------------------
-LARANJA, AZUL, ROXO, VERDE, CINZA = "F15A24", "3779E3", "9760CF", "4F7A66", "595959"
+# logo usado nos slides: deixe o arquivo logo_fpa.png na mesma pasta deste script
+LOGO_FPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_fpa.png")
+ADITIVO = "8/9"            # nome do aditivo nos títulos do POT
+ADITIVO_DIA_INICIO = 15    # o aditivo começou no dia 15 do 1º mês (None se começou no dia 1)
+EMENDA_NOME = "Janaina"    # aparece na capa da seção da Emenda ("" para não mostrar)
+# ordem dos insumos no comparativo projetado x realizado
+ORDEM_INSUMOS = ["Gastronomia", "Manut. e reparo", "Economia criativa", "Jardinagem", "Hig. e limpeza",
+                 "Corte e costura", "Lavanderia", "Cabeleireiro", "EPI"]
+
+FONTE, FONTE_LIGHT = "Poppins", "Poppins Light"
+FUNDO, BRANCO, PRETO = "FFFEFB", "FFFFFF", "000000"
+AZUL, LARANJA, LARANJA_2, ANIL = "3779E3", "F15922", "FF7337", "1800AD"
+C_BARRA, C_AMARELO, C_LILAS, C_ROXO = "4A7FF7", "FFBD59", "AE8DF5", "9761CE"
+C_CIANO, C_AZUL_ESC, C_VERDE_REC = "6CE5E8", "2F5F98", "61C882"
+C_RESC, C_VERDE, C_OURO, C_VERMELHO, C_AZUL_EMENDA = "41B8D5", "4D7966", "DAA501", "FF3131", "0074BC"
+C_GRADE, C_PILULA = "E6E6E6", "FFF1EB"
+
+FMT_VAL = "#,##0.00"
+FMT_MI = '#,##0.00,,"mi";-#,##0.00,,"mi";0'
+FMT_MI1 = '#,##0.0,,"mi";-#,##0.0,,"mi";0'
+FMT_MIL = '#,##0.00,"mil";-#,##0.00,"mil";0'
+FMT_INT = "#,##0"
 
 
 def brl(v):
@@ -492,211 +823,570 @@ def brl(v):
     return ("-" if v < 0 else "") + "R$ " + s
 
 
+def _br(v):
+    """1154728.59 -> '1.154.728,59'"""
+    return brl(v)[3:] if v >= 0 else "-" + brl(v)[4:]
+
+
+def _escala(maximo):
+    """Escala 'redonda' do eixo de valores, como a do Canva: (máximo, intervalo)."""
+    if not maximo or maximo <= 0:
+        return None, None
+    alvo = maximo / 5
+    pot = 10 ** np.floor(np.log10(alvo))
+    passo = min((1, 2, 5, 10), key=lambda m: abs(np.log10(m * pot) - np.log10(alvo))) * pot
+    return float(np.ceil(maximo / passo - 1e-9) * passo), float(passo)
+
+
 def gerar_pptx(res, somar_geral_em_glicerio=True) -> bytes:
     from pptx import Presentation
     from pptx.chart.data import CategoryChartData
     from pptx.dml.color import RGBColor
-    from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_LEGEND_POSITION
-    from pptx.enum.text import PP_ALIGN
+    from pptx.enum.chart import XL_CHART_TYPE, XL_MARKER_STYLE
+    from pptx.enum.chart import XL_TICK_LABEL_POSITION, XL_TICK_MARK
+    from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.oxml.ns import qn
     from pptx.util import Inches, Pt
+    from lxml import etree
 
     prs = Presentation()
     prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
     vazio = prs.slide_layouts[6]
     rgb = RGBColor.from_string
+    ESQ, CENTRO, DIR, JUST = PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT, PP_ALIGN.JUSTIFY
+    LIN = XL_CHART_TYPE.LINE_MARKERS
 
-    def texto(slide, x, y, w, h, txt, tam=14, cor=CINZA, negrito=False, alinhar=None):
-        tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        p = tf.paragraphs[0]
-        p.text = txt
-        if alinhar:
-            p.alignment = alinhar
-        p.font.size, p.font.bold = Pt(tam), negrito
-        p.font.color.rgb = rgb(cor)
-        return tb
+    per = pd.Period(res["mes_key"], "M")
+    mes_ext, mes_abr, ano, aa = MESES_EXT[per.month - 1], MESES_ABR[per.month - 1], per.year, str(per.year)[2:]
 
-    def novo(titulo, subtitulo=None):
+    # ---------------- peças básicas ----------------
+    def slide(cor_fundo=FUNDO):
         s = prs.slides.add_slide(vazio)
-        texto(s, 0.5, 0.3, 12.3, 0.9, titulo, 30, LARANJA, True)
-        if subtitulo:
-            texto(s, 0.5, 1.05, 12.3, 0.5, subtitulo, 16, AZUL, True)
+        s.background.fill.solid()
+        s.background.fill.fore_color.rgb = rgb(cor_fundo)
         return s
 
-    def barras(slide, x, y, w, h, cats, series, cores, tipo=XL_CHART_TYPE.BAR_CLUSTERED,
-               fmt="#,##0", legenda=False, titulo=None):
-        cats, series = list(cats), {k: list(v) for k, v in series.items()}
-        if tipo == XL_CHART_TYPE.BAR_CLUSTERED:  # o PowerPoint desenha a 1ª categoria embaixo
-            cats = cats[::-1]
-            series = {k: v[::-1] for k, v in series.items()}
-        cd = CategoryChartData()
-        cd.categories = cats
-        for nome, vals in series.items():
-            cd.add_series(nome, [float(v) for v in vals])
-        gf = slide.shapes.add_chart(tipo, Inches(x), Inches(y), Inches(w), Inches(h), cd)
-        ch = gf.chart
-        ch.font.size = Pt(12)
-        ch.has_title = bool(titulo)
-        if titulo:
-            ch.chart_title.text_frame.text = titulo
-            ch.chart_title.text_frame.paragraphs[0].font.size = Pt(14)
-            ch.chart_title.text_frame.paragraphs[0].font.bold = True
-        ch.has_legend = legenda
-        if legenda:
-            ch.legend.position = XL_LEGEND_POSITION.TOP
-            ch.legend.include_in_layout = False
-        plot = ch.plots[0]
-        plot.gap_width = 50
-        plot.has_data_labels = True
-        dl = plot.data_labels
-        dl.number_format, dl.number_format_is_linked = fmt, False
-        dl.font.size = Pt(11)
-        dl.position = XL_LABEL_POSITION.OUTSIDE_END
-        for s, cor in zip(plot.series, cores):
-            s.format.fill.solid()
-            s.format.fill.fore_color.rgb = rgb(cor)
-        va = ch.value_axis
-        va.has_major_gridlines = True
-        va.major_gridlines.format.line.color.rgb = rgb("D9D9D9")
-        va.tick_labels.number_format, va.tick_labels.number_format_is_linked = fmt, False
-        return ch
+    def texto(s, x, y, w, linhas, tam, cor=PRETO, negrito=False, alinhar=ESQ, fonte=FONTE, trk=-5.0,
+              entrelinha=1.08, quebra=True):
+        """Caixa de texto. (x, y) é o canto superior esquerdo da linha no Canva; trk é o espaçamento
+        entre letras em % do tamanho (o Canva usa -5% na maioria dos textos).
+        linhas: texto (\\n separa parágrafos) ou lista de parágrafos; um parágrafo pode ser uma lista
+        de trechos (texto, {"negrito": .., "fonte": .., "tam": .., "cor": .., "trk": ..})."""
+        if isinstance(linhas, str):
+            linhas = linhas.split("\n")
+        h = len(linhas) * tam * entrelinha / 72 + 0.1
+        # o PowerPoint desenha a letra um pouco mais acima que o Canva: compensa aqui
+        tb = s.shapes.add_textbox(Inches(x), Inches(y + 0.074 * tam / 72), Inches(w), Inches(h))
+        tf = tb.text_frame
+        tf.word_wrap = quebra
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.TOP
+        for i, par in enumerate(linhas):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment = alinhar
+            p.line_spacing = Pt(tam * entrelinha)
+            for trecho in ([(par, {})] if isinstance(par, str) else par):
+                t, o = trecho if isinstance(trecho, tuple) else (trecho, {})
+                r = p.add_run()
+                r.text = t
+                f = r.font
+                f.name = o.get("fonte", fonte)
+                tam_r = o.get("tam", tam)
+                f.size = Pt(tam_r)
+                f.bold = o.get("negrito", negrito)
+                f.color.rgb = rgb(o.get("cor", cor))
+                t_trk = o.get("trk", trk)
+                if t_trk:
+                    r._r.get_or_add_rPr().set("spc", str(int(round(t_trk / 100 * tam_r * 100))))
+        return tb
 
-    def pizza(slide, x, y, w, h, cats, vals, cores):
+    def centro(cx, w):
+        return cx - w / 2
+
+    def forma(s, tipo, x, y, w, h, cor, ajustes=None):
+        sh = s.shapes.add_shape(tipo, Inches(x), Inches(y), Inches(w), Inches(h))
+        estilo = sh._element.find(qn("p:style"))  # sem sombra/contorno do tema
+        if estilo is not None:
+            sh._element.remove(estilo)
+        sh.fill.solid()
+        sh.fill.fore_color.rgb = rgb(cor)
+        sh.line.fill.background()
+        for i, v in enumerate(ajustes or []):
+            sh.adjustments[i] = v
+        return sh
+
+    def logo(s, x, y, w=2.03, h=1.36):
+        if not os.path.exists(LOGO_FPA):
+            return
+        pic = s.shapes.add_picture(LOGO_FPA, Inches(x), Inches(y), Inches(w), Inches(h))
+        blip = pic._element.find(".//" + qn("a:blip"))  # logo em marca d'água, como no Canva (40%)
+        etree.SubElement(blip, qn("a:alphaModFix")).set("amt", "40000")
+
+    def legenda(s, cx, y, itens, tam, diam):
+        """Legenda com bolinhas, centrada em cx (y = topo do texto no Canva)."""
+        larg = [len(n) * tam * 0.56 / 72 + 0.05 for n, _ in itens]
+        esp = diam * 1.4
+        total = sum(diam + 0.07 + l for l in larg) + esp * (len(itens) - 1)
+        x = cx - total / 2
+        for (nome, cor), l in zip(itens, larg):
+            forma(s, MSO_SHAPE.OVAL, x, y + tam * 0.42 / 72 - diam / 2 + 0.03, diam, diam, cor)
+            texto(s, x + diam + 0.07, y, l + 0.3, nome, tam, trk=0)
+            x += diam + 0.07 + l + esp
+
+    # ---------------- gráficos ----------------
+    # Barras desenhadas com formas (retângulos de ponta arredondada, como no Canva): o gráfico
+    # nativo do PowerPoint não arredonda barras. Cada gráfico vira um grupo de formas.
+    def _txt_eixo(v, fmt):
+        if v == 0:
+            return "0"
+        if fmt == FMT_MI:
+            return _br(v / 1e6) + "mi"
+        if fmt == FMT_MI1:
+            return f"{v / 1e6:.1f}".replace(".", ",") + "mi"
+        if fmt == FMT_MIL:
+            return _br(v / 1e3) + "mil"
+        return _br(v)[:-3]
+
+    def _larg(txt, tam):
+        return len(txt) * tam * 0.56 / 72
+
+    def caixa(alvo, x, y, w, h, partes, tam, alinhar=ESQ, rot=0):
+        """Texto de gráfico centrado na vertical em (y, y + h). partes: [(texto, negrito, cor, tamanho)]."""
+        tb = alvo.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tf = tb.text_frame
+        tf.word_wrap = False
+        tf.auto_size = None
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p = tf.paragraphs[0]
+        p.alignment = alinhar
+        for t, negrito, cor, tamanho in partes:
+            r = p.add_run()
+            r.text = t
+            r.font.name, r.font.bold = FONTE, negrito
+            r.font.size = Pt(tamanho or tam)
+            r.font.color.rgb = rgb(cor)
+        if rot:
+            tb.rotation = rot
+        return tb
+
+    def linha_grade(alvo, x1, y1, x2, y2):
+        ln = alvo.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1), Inches(y1), Inches(x2), Inches(y2))
+        estilo = ln._element.find(qn("p:style"))
+        if estilo is not None:
+            ln._element.remove(estilo)
+        ln.line.color.rgb = rgb(C_GRADE)
+        ln.line.width = Pt(0.75)
+
+    def barra(alvo, horizontal, x0, y0, comp, esp, cor, raio):
+        """Barra com a ponta arredondada. (x0, y0): canto da base (esquerda/topo na horizontal;
+        esquerda/baixo na vertical)."""
+        if comp <= 0.004:
+            return
+        r = min(raio, esp / 2, comp / 2)
+        if horizontal:  # forma com o topo arredondado girada 90° (o topo vira a ponta direita)
+            cx, cy = x0 + comp / 2, y0 + esp / 2
+            sh = forma(alvo, MSO_SHAPE.ROUND_2_SAME_RECTANGLE, cx - esp / 2, cy - comp / 2, esp, comp, cor,
+                       [r / min(esp, comp), 0.0])
+            sh.rotation = 90
+        else:
+            forma(alvo, MSO_SHAPE.ROUND_2_SAME_RECTANGLE, x0, y0 - comp, esp, comp, cor, [r / min(esp, comp), 0.0])
+
+    def barras(s, x, y, w, h, cats, series, cores, vertical=False, tam=10.7, tam_rot=None, fmt_eixo=FMT_MIL,
+               gap=20, raio=0.08, rotulos="auto", cor_dentro=BRANCO, pcts=None, tam_pct=13.3, cores_pontos=None,
+               eixo_topo=False, rot_cats=0):
+        """Gráfico de barras (horizontal) ou colunas (vertical=True).
+        rotulos: 'auto' (dentro da barra se couber, senão fora), 'fora', 'dentro' ou None; um por série ou um só.
+        cor_dentro: cor do valor dentro da barra (uma por série, ou lista por ponto quando há uma série).
+        pcts: {índice da série: lista de %} mostra o % em negrito depois da barra (Realizado)."""
+        cats = [str(c) for c in cats]
+        nomes = list(series)
+        vals = [[float(v) for v in series[k]] for k in nomes]
+        ns, n = len(vals), len(cats)
+        modos = rotulos if isinstance(rotulos, (list, tuple)) else [rotulos] * ns
+        cores_d = cor_dentro if isinstance(cor_dentro, (list, tuple)) else [cor_dentro] * ns
+        pcts = pcts or {}
+        tr = tam_rot or tam
+        mx, passo = _escala(max([max(v) for v in vals if v] + [0]))
+        mx, passo = (mx, passo) if mx else (1.0, 1.0)
+        ticks = [passo * k for k in range(int(round(mx / passo)) + 1)]
+        g = s.shapes.add_group_shape()
+
+        def rot_txt(i, j, v):
+            p = pcts.get(i)
+            return _br(v) if v else "", (f"{p[j]:.0%}" if p is not None and pd.notna(p[j]) else "")
+
+        if not vertical:
+            lab_w = min(max(_larg(c, tam) for c in cats) + 0.15, w * 0.4)
+            eixo_h = tam * 1.7 / 72
+            pw = w - lab_w - 0.1
+            for i in range(ns):  # deixa espaço para os rótulos de fora da maior barra
+                for j, v in enumerate(vals[i]):
+                    tv, tp = rot_txt(i, j, v)
+                    lw = (_larg(tv, tr) + 0.08 if modos[i] == "fora" else 0) + (_larg(tp, tam_pct) + 0.2 if tp else 0)
+                    if v > 0 and lw:
+                        pw = min(pw, (w - lab_w - lw) / (v / mx))
+            px, py, ph = x + lab_w, y + (eixo_h if eixo_topo else 0), h - eixo_h
+            for tk in ticks:
+                xv = px + tk / mx * pw
+                linha_grade(g, xv, py, xv, py + ph)
+                caixa(g, xv - 0.6, (y if eixo_topo else py + ph + 0.02), 1.2, eixo_h - 0.02,
+                      [(_txt_eixo(tk, fmt_eixo), False, PRETO, None)], tam, CENTRO)
+            banda = ph / n
+            esp = banda / (ns + gap / 100)
+            for j, cat in enumerate(cats):
+                caixa(g, x, py + j * banda, lab_w - 0.1, banda, [(cat, False, PRETO, None)], tam, DIR)
+                for i in range(ns):
+                    v = vals[i][j]
+                    y0 = py + j * banda + (banda - ns * esp) / 2 + i * esp
+                    comp = max(v, 0) / mx * pw
+                    cor = cores_pontos[j] if (cores_pontos and i == 0) else cores[i]
+                    barra(g, True, px, y0, comp, esp, cor, raio)
+                    tv, tp = rot_txt(i, j, v)
+                    fim = px + comp
+                    if tv and modos[i]:
+                        dentro = modos[i] == "dentro" or (modos[i] == "auto" and comp > _larg(tv, tr) + 0.15)
+                        if dentro:
+                            cor_t = cores_d[j] if (ns == 1 and isinstance(cor_dentro, (list, tuple))) else cores_d[i]
+                            caixa(g, fim - 0.06 - _larg(tv, tr) - 0.5, y0, _larg(tv, tr) + 0.5, esp,
+                                  [(tv, False, cor_t, tr)], tr, DIR)
+                        else:
+                            caixa(g, fim + 0.04, y0, _larg(tv, tr) + 0.3, esp, [(tv, False, PRETO, tr)], tr)
+                            fim += 0.04 + _larg(tv, tr)
+                    if tp:
+                        caixa(g, fim + 0.12, y0, _larg(tp, tam_pct) + 0.3, esp, [(tp, True, PRETO, tam_pct)], tam_pct)
+        else:
+            ax_w = max(_larg(_txt_eixo(t, fmt_eixo), tam) for t in ticks) + 0.12
+            if rot_cats:
+                cat_h = max(_larg(c, tam) for c in cats) * 0.72 + 0.15
+            else:
+                cat_h = tam * 1.7 / 72
+            topo_rot = tr * 1.6 / 72
+            px, pw = x + ax_w, w - ax_w
+            py, ph = y + topo_rot, h - topo_rot - cat_h
+            base = py + ph
+            for tk in ticks:
+                yv = base - tk / mx * ph
+                linha_grade(g, px, yv, px + pw, yv)
+                caixa(g, x, yv - 0.15, ax_w - 0.1, 0.3, [(_txt_eixo(tk, fmt_eixo), False, PRETO, None)], tam, DIR)
+            banda = pw / n
+            esp = banda / (ns + gap / 100)
+            for j, cat in enumerate(cats):
+                cxb = px + (j + 0.5) * banda
+                if rot_cats:
+                    bw, bh = _larg(cat, tam) + 0.1, tam * 1.5 / 72
+                    c45 = 0.7071
+                    ccx, ccy = cxb - bw / 2 * c45, base + 0.06 + bw / 2 * c45
+                    caixa(g, ccx - bw / 2, ccy - bh / 2, bw, bh, [(cat, False, PRETO, None)], tam, DIR, rot=rot_cats)
+                else:
+                    caixa(g, cxb - banda / 2 - 0.3, base + 0.02, banda + 0.6, cat_h - 0.02,
+                          [(cat, False, PRETO, None)], tam, CENTRO)
+                for i in range(ns):
+                    v = vals[i][j]
+                    x0 = px + j * banda + (banda - ns * esp) / 2 + i * esp
+                    comp = max(v, 0) / mx * ph
+                    cor = cores_pontos[j] if (cores_pontos and i == 0) else cores[i]
+                    barra(g, False, x0, base, comp, esp, cor, raio)
+                    tv, _ = rot_txt(i, j, v)
+                    if tv and modos[i]:
+                        alt = tr * 1.5 / 72
+                        if modos[i] == "dentro" or (modos[i] == "auto" and comp > alt + 0.15
+                                                     and esp > _larg(tv, tr) + 0.08):
+                            cor_t = cores_d[j] if (ns == 1 and isinstance(cor_dentro, (list, tuple))) else cores_d[i]
+                            caixa(g, x0 - 0.5, base - comp + 0.05, esp + 1.0, alt, [(tv, False, cor_t, tr)], tr, CENTRO)
+                        else:
+                            caixa(g, x0 - 0.5, base - comp - alt - 0.02, esp + 1.0, alt, [(tv, False, PRETO, tr)],
+                                  tr, CENTRO)
+        return g
+
+    def grafico_linha(s, x, y, w, h, cats, series, cores, tam=14.4, fmt_eixo=FMT_MI):
+        """Gráfico de linhas nativo (não tem barras para arredondar)."""
         cd = CategoryChartData()
         cd.categories = list(cats)
-        cd.add_series("Receitas", [float(v) for v in vals])
-        ch = slide.shapes.add_chart(XL_CHART_TYPE.PIE, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
-        ch.font.size = Pt(13)
-        ch.has_title = False
-        ch.has_legend = True
-        ch.legend.position = XL_LEGEND_POSITION.RIGHT
-        ch.legend.include_in_layout = False
-        plot = ch.plots[0]
-        plot.has_data_labels = True
-        plot.data_labels.show_percentage = True
-        plot.data_labels.show_value = False
-        plot.data_labels.number_format, plot.data_labels.number_format_is_linked = "0.0%", False
-        plot.data_labels.font.size = Pt(13)
-        for i, cor in enumerate(cores[:len(cats)]):
-            pt = plot.series[0].points[i]
-            pt.format.fill.solid()
-            pt.format.fill.fore_color.rgb = rgb(cor)
+        for nome, vs in series.items():
+            cd.add_series(nome, [float(v) for v in vs])
+        ch = s.shapes.add_chart(LIN, Inches(x), Inches(y), Inches(w), Inches(h), cd).chart
+        ch.font.name, ch.font.size = FONTE, Pt(tam)
+        ch.font.color.rgb = rgb(PRETO)
+        ch.has_title = ch.has_legend = False
+        for sr, cor in zip(ch.plots[0].series, cores):
+            sr.smooth = False
+            sr.format.line.color.rgb = rgb(cor)
+            sr.format.line.width = Pt(2.25)
+            sr.marker.style = XL_MARKER_STYLE.CIRCLE
+            sr.marker.size = 5
+            sr.marker.format.fill.solid()
+            sr.marker.format.fill.fore_color.rgb = rgb(cor)
+            sr.marker.format.line.color.rgb = rgb(cor)
+        va, ca = ch.value_axis, ch.category_axis
+        va.has_major_gridlines = True
+        va.major_gridlines.format.line.color.rgb = rgb(C_GRADE)
+        va.major_gridlines.format.line.width = Pt(0.75)
+        va.format.line.fill.background()
+        va.major_tick_mark = va.minor_tick_mark = XL_TICK_MARK.NONE
+        va.tick_labels.number_format, va.tick_labels.number_format_is_linked = fmt_eixo, False
+        va.minimum_scale = 0
+        mx, passo = _escala(max([max(v) for v in series.values() if len(v)] + [0]))
+        if mx:
+            va.maximum_scale, va.major_unit = mx, passo
+        ca.major_tick_mark = ca.minor_tick_mark = XL_TICK_MARK.NONE
+        ca.format.line.color.rgb = rgb(C_GRADE)
+        ca.tick_label_position = XL_TICK_LABEL_POSITION.LOW
+        return ch
 
     def serie_mensal(indicadores):
         h = res["historico"]
-        meses = sorted(h["mes"].unique())
-        rotulos = [f"{MESES_ABR[int(m[5:7]) - 1]}/{m[2:4]}" for m in meses]
+        meses = sorted(h.loc[h["indicador"].isin(indicadores), "mes"].unique())
         series = {}
         for ind in indicadores:
             sub = h[h["indicador"] == ind].set_index("mes")["valor"]
             series[ind] = [float(sub.get(m, 0.0)) for m in meses]
-        return rotulos, series
+        return [_rotulo(m) for m in meses], series
 
-    prov_nota = ("Provisões (rubricas 3.x) incluídas; pagamentos de provisão fora das 6 áreas."
-                 if res["incluir_provisoes"] else "Provisões (rubricas 3.x) não incluídas.")
+    # ---------------- capas ----------------
+    def secao(linhas, x, y, logo_xy=(11.30, 0.0)):
+        """Capa de seção: faixa azul à esquerda e título laranja. linhas = lista de blocos (y, texto)."""
+        s = slide()
+        forma(s, MSO_SHAPE.RECTANGLE, 0, 0, 3.19, 7.5, AZUL)
+        logo(s, *logo_xy)
+        for yy, bloco in zip(y, linhas):
+            texto(s, x, yy, 13.33 - x, bloco, 70.8, LARANJA, True)
 
-    # capa
-    s = prs.slides.add_slide(vazio)
-    fundo = s.shapes.add_shape(1, 0, 0, prs.slide_width, prs.slide_height)
-    fundo.fill.solid()
-    fundo.fill.fore_color.rgb = rgb(AZUL)
-    fundo.line.fill.background()
-    texto(s, 0.5, 2.4, 12.3, 1.6, "Financeiro", 80, "FFFFFF", True, PP_ALIGN.CENTER)
-    texto(s, 0.5, 4.3, 12.3, 0.8, res["mes_extenso"], 28, "FFFFFF", True, PP_ALIGN.CENTER)
+    def titulo_pot(s, x=0.11, y=0.02, tam=40.0):
+        texto(s, x, y, 6.0, "POT Redenção", tam, LARANJA, True)
 
-    # receitas FPA próprio (movimentação)
+    # =============== 1. capa ===============
+    s = slide(AZUL)
+    texto(s, 0.0, 1.43, 13.333, "Financeiro", 146.4, BRANCO, True, CENTRO, trk=-3.1)
+    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 4.26, 5.56, 4.82, 1.43, FUNDO, [0.04])
+    texto(s, 4.26, 5.81, 4.82, res["mes_extenso"], 32, AZUL, True, CENTRO)
+    forma(s, MSO_SHAPE.DONUT, 12.645, -0.24, 1.75, 1.75, FUNDO, [0.238])
+    forma(s, MSO_SHAPE.DONUT, 0.12, 6.755, 1.75, 1.75, FUNDO, [0.238])
+
+    # =============== 2. totalidade das receitas (FPA próprio) ===============
     if res["tem_mov"]:
-        s = novo("FINANCEIRO - TOTALIDADE DAS RECEITAS", f"FPA próprio, {res['mes_extenso']}")
+        s = slide()
+        texto(s, 0.24, 0.25, 10.8, ["FINANCEIRO - TOTALIDADE DAS RECEITAS",
+                                     [(mes_ext, {}), (" - ", {"negrito": False}), (str(ano), {})]],
+              37.3, LARANJA_2, True, trk=-4.4)
+        logo(s, 11.14, 0.19)
         fontes = res["fpa_fontes"]
         if len(fontes):
-            pizza(s, 1.5, 1.6, 10.3, 5.0, fontes.index, fontes.values,
-                  [AZUL, "F4B76A", "FFDD57", "E879C4", "EE7480", ROXO])
-        texto(s, 0.5, 6.75, 12.3, 0.6,
-              f"Receita total: {brl(res['fpa_receita'])}. Vitrine Social e a divisão entre doação recorrente e "
-              "pontual não constam na movimentação detalhada: complementar manualmente.", 12)
+            barras(s, 0.57, 1.74, 9.15, 4.82, fontes.index, {"Receita": fontes.values}, [C_VERDE_REC],
+                   tam=12.1, fmt_eixo=FMT_INT, gap=12, raio=0.07, rotulos="fora", eixo_topo=True)
+        texto(s, centro(11.59, 3.4), 2.58, 3.4, ["Total de receitas", "no mês", brl(res["fpa_receita"])],
+              26.7, ANIL, True, CENTRO, trk=-4.0)
 
-    # POT: despesa realizada e por área
-    s = novo("POT Redenção", res["mes_extenso"])
+    # =============== 3. seção POT ===============
+    secao(["Projeto POT II"], 5.27, [3.06])
+
+    # =============== 4. POT: despesa do mês ===============
+    s = slide()
+    titulo_pot(s)
+    texto(s, 9.0, 0.05, 4.12, f"{mes_ext}/{aa}", 21.8, AZUL, True, DIR)
     a = res["area"]
-    tem_proj = a["projetado"].notna().any()
+    tem_proj = a["projetado"].notna().any() and pd.notna(res["projetado_total"])
     if tem_proj:
+        legenda(s, 3.48, 2.07, [("Despesa projetada", C_CIANO), ("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
         pct = res["realizado_total"] / res["projetado_total"] if res["projetado_total"] else 0
-        texto(s, 0.5, 1.55, 5.5, 0.5, f"{pct:.0%} da despesa projetada", 20, AZUL, True, PP_ALIGN.CENTER)
-        barras(s, 0.4, 2.1, 5.6, 4.4, ["Despesa projetada", "Despesa realizada"],
-               {"Valor": [res["projetado_total"], res["realizado_total"]]}, [AZUL],
-               XL_CHART_TYPE.COLUMN_CLUSTERED)
-        cats = [f"{r.area} ({r.pct_realizado:.0%})" if pd.notna(r.pct_realizado) else r.area
-                for r in a.itertuples()]
-        barras(s, 6.3, 1.6, 6.6, 4.9, cats, {"Projetado": a["projetado"].fillna(0),
-                                              "Realizado": a["realizado"]}, [AZUL, "F4B76A"],
-               legenda=True, titulo="Despesa por rubrica")
+        texto(s, centro(3.84, 4.5), 2.33, 4.5, f"{pct:.0%}  despesa projetada", 18.7, AZUL, alinhar=CENTRO)
+        vals = [res["projetado_total"], res["realizado_total"]]
+        barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa projetada", "Despesa realizada"], {"Valor": vals},
+               [C_CIANO], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=11, raio=0.136, rotulos="dentro",
+               cor_dentro=[PRETO, BRANCO], cores_pontos=[C_CIANO, C_AZUL_ESC])
     else:
-        barras(s, 0.4, 1.6, 5.6, 4.9, ["Despesa realizada"], {"Valor": [res["realizado_total"]]},
-               [AZUL], XL_CHART_TYPE.COLUMN_CLUSTERED)
-        barras(s, 6.3, 1.6, 6.6, 4.9, a["area"], {"Realizado": a["realizado"]}, [AZUL],
-               titulo="Despesa por rubrica")
-    texto(s, 0.5, 6.7, 12.3, 0.6,
-          f"Despesa realizada: {brl(res['realizado_total'])}. {prov_nota}"
-          + ("" if tem_proj else " Projetado não informado."), 12)
+        legenda(s, 3.48, 2.07, [("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
+        barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa realizada"], {"Valor": [res["realizado_total"]]},
+               [C_AZUL_ESC], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=60, raio=0.136, rotulos="dentro")
+    texto(s, centro(9.99, 5.0), 1.08, 5.0, "Despesa por rúbrica", 20, PRETO, True, CENTRO)
+    nomes = ["Departamento Pessoal" if n == "Pessoal" else n for n in a["area"]]
+    barras(s, 6.89, 1.81, 6.44, 5.41, nomes, {"Realizado": a["realizado"]}, [C_BARRA], tam=10.7,
+           fmt_eixo=FMT_MI, gap=19, raio=0.107, rotulos="fora")
 
-    # custo por CF e por curso
-    s = novo("POT Redenção", f"Custo por CF e gasto por curso, {res['mes_extenso']}")
+    if res["tem_orc"]:
+        n, tot = res["n_mes_aditivo"], len(res["meses_aditivo"])
+        qual = ("último mês" if n == tot else "penúltimo mês" if n == tot - 1 else f"{n}º mês") if n else mes_ext
+        janela = res["meses_aditivo"]
+
+        # =============== 5. projetado x realizado acumulado ===============
+        s = slide()
+        titulo_pot(s, 0.21, 0.16, 24)
+        logo(s, 11.14, 0.19)
+        texto(s, centro(5.88, 9.0), 0.98, 9.0, f"Projetado X Realizado - {qual} do aditivo {ADITIVO}", 20.1,
+              alinhar=CENTRO, trk=0)
+        legenda(s, 5.88, 1.59, [("Projetado", C_BARRA), ("Realizado", C_AMARELO)], 13.4, 0.19)
+        ac = res["acumulado"]
+        nomes = ["Despesa de pessoal" if n_ == "Pessoal" else n_ for n_ in ac["area"]]
+        barras(s, 0.21, 1.95, 11.4, 5.28, nomes, {"Projetado": ac["projetado"], "Realizado": ac["realizado"]},
+               [C_BARRA, C_AMARELO], tam=13.4, fmt_eixo=FMT_MI, gap=40, raio=0.05, cor_dentro=[BRANCO, PRETO],
+               pcts={1: list(ac["pct_realizado"])})
+
+        # =============== 6. acompanhamento mensal ===============
+        s = slide()
+        titulo_pot(s, 0.0, -0.06)
+        if janela:
+            p0 = pd.Period(janela[0], "M")
+            inicio = f"{MESES_EXT[p0.month - 1].lower()} /{str(p0.year)[2:]}"
+            if ADITIVO_DIA_INICIO and ADITIVO_DIA_INICIO > 1:
+                inicio = "2º quinzena de " + inicio
+            periodo = f"{inicio} à {_rotulo(janela[-1])}"
+        else:
+            periodo = res["periodo_acum"]
+        texto(s, 0.2, 0.91, 12.93, f"Acompanhamento mensal - aditivo {ADITIVO} ({periodo})", 22.7, PRETO, True,
+              CENTRO, trk=-2.8)
+        legenda(s, 6.67, 2.10, [("Despesa do mês", C_VERMELHO), ("Saldo no mês", AZUL)], 14.4, 0.20)
+        me = res["mensal"]
+        if len(me):
+            rot = [_rotulo(m) for m in me["mes"]]
+            if ADITIVO_DIA_INICIO and janela and me["mes"].iloc[0] == janela[0]:
+                rot[0] = f"{ADITIVO_DIA_INICIO} {rot[0]}"
+            grafico_linha(s, 0.41, 2.45, 12.52, 4.04, rot,
+                          {"Despesa do mês": me["despesa"], "Saldo no mês": me["saldo"]}, [C_VERMELHO, AZUL])
+
+        # =============== 7. insumos projetado x realizado ===============
+        s = slide()
+        titulo_pot(s, 0.21, 0.16, 24)
+        logo(s, 11.14, 0.19)
+        texto(s, centro(5.0, 8.4), 0.81, 8.4,
+              f"Comparativo do insumos - Projetado x Realizado - {qual} do aditivo {ADITIVO}", 16.1, PRETO, True,
+              CENTRO, trk=0, entrelinha=1.39)
+        legenda(s, 4.96, 1.61, [("Projetado", C_BARRA), ("Realizado", C_LILAS)], 10.7, 0.15)
+        ins = res["insumos"].copy()
+        ins["_o"] = [ORDEM_INSUMOS.index(i) if i in ORDEM_INSUMOS else 99 for i in ins["insumo"]]
+        ins = ins.sort_values("_o", kind="stable")
+        barras(s, 0.49, 1.85, 9.05, 4.28, ins["insumo"],
+               {"Projetado": ins["projetado"], "Realizado": ins["realizado"]}, [C_BARRA, C_LILAS],
+               tam=10.7, tam_rot=9.3, fmt_eixo=FMT_MIL, gap=45, raio=1.0, pcts={1: list(ins["pct_realizado"])})
+        texto(s, 0.65, 6.23, 12.48, [[("OBS:", {"negrito": True}), (" (editar)", {})]], 18, alinhar=CENTRO, trk=0)
+
+    # =============== 8. custo por CF e gasto por curso ===============
+    s = slide()
+    titulo_pot(s, 0.0, -0.06)
+    logo(s, 11.82, -0.05, 1.35, 0.90)
+    texto(s, centro(3.46, 3.0), 0.86, 3.0, "Custo por CF", 14, PRETO, True, CENTRO, trk=0)
     cf = tabela_cf(res, somar_geral_em_glicerio)
-    barras(s, 0.4, 1.6, 6.4, 5.0, cf["cf"], {"Custo": cf["valor"]}, [LARANJA], titulo="Custo por CF")
+    barras(s, 0.0, 1.12, 6.94, 5.98, cf["cf"], {"Custo": cf["valor"]}, [LARANJA_2], tam=9.3, fmt_eixo=FMT_MIL,
+           gap=20, raio=0.08, rotulos="fora")
+    texto(s, 7.94, 1.04, 5.3, "Nota: Dados abaixo por regime de caixa", 13.3, PRETO, True)
+    texto(s, centro(9.67, 3.0), 1.55, 3.0, "Gasto por curso", 11.6, alinhar=CENTRO, trk=0)
     cu = res["curso"]
-    barras(s, 6.9, 1.6, 6.0, 4.2, cu["curso"], {"Gasto": cu["valor"]}, [AZUL],
-           titulo="Gasto por curso (insumos)")
-    nota_geral = (f" CF '1 - GERAL' ({brl(res['cf_geral'])}) somado em Glicério."
-                  if somar_geral_em_glicerio and res["cf_geral"] else "")
-    texto(s, 6.9, 5.85, 6.0, 1.2,
-          "Comentário: (editar) Custo por CF sem provisões (3.x)." + nota_geral, 12)
+    barras(s, 7.09, 1.8, 5.18, 4.66, cu["curso"], {"Gasto": cu["valor"]}, [C_BARRA], tam=7.7,
+           fmt_eixo=FMT_MIL, gap=20, raio=0.07)
+    texto(s, 7.08, 6.58, 0.3, "•", 14.4)
+    texto(s, 7.32, 6.58, 5.98, "(editar)", 14.4, alinhar=JUST)
 
-    # rescisões
-    s = novo("POT Redenção", f"Rescisões, {res['mes_extenso']}")
-    rot, ser = serie_mensal(["Rescisões (POT II)"])
-    barras(s, 0.4, 1.6, 7.2, 4.9, rot, ser, ["40B6D6"], XL_CHART_TYPE.COLUMN_CLUSTERED,
-           titulo="Rescisões, série histórica")
-    barras(s, 7.8, 1.6, 5.1, 4.9, ["Demais gastos com RH", "Rescisões"],
-           {"Valor": [res["demais_rh"], res["rescisoes"]]}, [ROXO],
-           titulo=f"Proporção de gastos, {res['mes_label']}")
-    texto(s, 0.5, 6.7, 12.3, 0.6, f"Rescisões do mês: {brl(res['rescisoes'])}.", 12)
+    # =============== 9. rescisões ===============
+    s = slide()
+    texto(s, 0.23, 0.21, 6.0, "POT Redenção", 37.3, LARANJA, True)
+    texto(s, 0.23, 0.81, 6.0, f"{mes_abr}/ {ano}", 28, LARANJA)
+    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 0.25, 1.70, 3.50, 0.62, C_PILULA, [0.2])
+    ini, _, fim = res["periodo_acum"].partition(" a ")
+    per_resc = f"{ini[:3].lower()}./{ini[4:]} a {fim[:3].lower()}/{fim[4:]}" if fim else res["periodo_acum"]
+    texto(s, 0.1, 1.75, 3.8, f"Gastos com rescisões ({per_resc})", 13.0, LARANJA_2, alinhar=CENTRO)
+    texto(s, 0.1, 1.94, 3.8, brl(res["rescisoes_acum"]), 17.2, LARANJA_2, True, CENTRO)
+    texto(s, 3.80, 2.11, 3.9, "OBS: Dados por regime de caixa", 13.3, PRETO, True)
+    texto(s, centro(3.83, 5.0), 2.94, 5.0, "Rescisões - Série histórica", 16, PRETO, True, CENTRO, trk=0)
+    rot, ser = serie_mensal(["POT II - rescisões"])
+    if rot:
+        barras(s, 0.0, 3.25, 7.96, 4.2, rot, ser, [C_RESC], vertical=True, tam=10.7, tam_rot=6.7, fmt_eixo=FMT_MIL,
+               gap=10, raio=0.041, rotulos="fora", rot_cats=-45)
+    texto(s, centro(10.5, 5.0), 1.32, 5.0, f"Proporção de gastos - {mes_ext} {aa}", 16, PRETO, True, CENTRO, trk=0)
+    barras(s, 7.96, 1.62, 5.11, 5.21, ["Demais gastos com RH", "Rescisões"],
+           {"Valor": [res["demais_rh"], res["rescisoes"]]}, [C_ROXO], tam=10.7, fmt_eixo=FMT_MI1, gap=11, raio=0.127)
 
     if res["tem_mov"]:
-        # FPA próprio: receitas e despesas
-        s = novo("FPA PRÓPRIO", res["mes_extenso"])
-        rot, ser = serie_mensal(["Receita FPA próprio", "Despesa FPA próprio"])
-        barras(s, 0.4, 1.6, 8.6, 4.9, rot, {"Receita": ser["Receita FPA próprio"],
-                                            "Despesas": ser["Despesa FPA próprio"]},
-               [VERDE, "D9A400"], XL_CHART_TYPE.COLUMN_CLUSTERED, legenda=True,
-               titulo="Série histórica de receitas")
-        texto(s, 9.4, 2.2, 3.6, 0.5, "Receita no mês", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 2.7, 3.6, 0.6, brl(res["fpa_receita"]), 22, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 3.8, 3.6, 0.5, "Despesa no mês", 18, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 4.3, 3.6, 0.6, brl(res["fpa_despesa"]), 22, LARANJA, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6,
-              "Receitas: aluguéis e doações. Despesas: gastos administrativos da fundação que não são "
-              "financiados por projetos.", 12)
+        # =============== 10. seção receitas e despesas próprias ===============
+        secao([["RECEITAS E DESPESAS", "PRÓPRIAS"]], 3.43, [2.65], (11.14, 0.19))
 
-        # Quebrada Digital
-        s = novo("FINANCEIRO - QUEBRADA DIGITAL - CF Geraldo Spínola", res["mes_extenso"])
+        # =============== 11. FPA próprio ===============
+        s = slide()
+        texto(s, 0.12, 0.61, 6.0, ["FPA PRÓPRIO", f"{mes_ext}/{ano}"], 37.3, AZUL, True)
+        for xg, cor, valor, nome in ((8.77, AZUL, res["fpa_receita"], "Receita"),
+                                     (10.95, LARANJA_2, res["fpa_despesa"], "Despesa")):
+            forma(s, MSO_SHAPE.BLOCK_ARC, xg, 0.23, 2.12, 2.12, cor, [108.0, 0.0, 0.146])
+            texto(s, xg, 0.80, 2.12, _br(valor), 15.3, PRETO, True, CENTRO)
+            texto(s, xg - 0.2, 1.23, 2.52, [nome, mes_ext], 17.8, alinhar=CENTRO)
+        texto(s, centro(6.29, 5.0), 2.13, 5.0, "Série histórica de receitas", 14.8, PRETO, True, CENTRO, trk=0)
+        legenda(s, 6.25, 2.57, [("Receita", C_VERDE), ("Despesas", C_OURO)], 9.9, 0.14)
+        rot, ser = serie_mensal(["FPA próprio - receita", "FPA próprio - despesa"])
+        if rot:
+            barras(s, 0.0, 2.8, 12.6, 4.1, rot, {"Receita": ser["FPA próprio - receita"],
+                                                "Despesas": ser["FPA próprio - despesa"]},
+                   [C_VERDE, C_OURO], vertical=True, tam=9.9, tam_rot=7.1, fmt_eixo=FMT_MIL, gap=27, raio=0.041,
+                   rotulos="fora")
+        texto(s, centro(5.77, 11.0), 6.87, 11.0,
+              [[("Receitas:", {"negrito": True}),
+                (" referem-se aos valores recebidos mensalmente provenientes de aluguéis e doações.",
+                 {"fonte": FONTE_LIGHT, "trk": 0})],
+               [("Despesas:", {"negrito": True}),
+                (" corresponde aos gastos administrativos da fundação que não são financiados por projetos.",
+                 {"fonte": FONTE_LIGHT, "trk": 0})]], 13.3, alinhar=CENTRO, entrelinha=1.14)
+
+        # =============== 12. seção Quebrada Digital ===============
+        secao(["CF Geraldo Spínola", "Quebrada Digital"], 3.87, [1.71, 3.85])
+
+        # =============== 13. Quebrada Digital ===============
+        s = slide()
+        texto(s, 0.23, 0.27, 13.1, f"FINANCEIRO - QUEBRADA DIGITAL - CF Geraldo Spinola - {mes_ext}/{ano}", 27,
+              LARANJA, True)
+        texto(s, centro(4.1, 4.0), 1.59, 4.0, f"Gastos {mes_abr.lower()}_{ano}", 12.1, PRETO, True, CENTRO, trk=0)
         qd = res["qd"]
-        barras(s, 0.4, 1.6, 8.6, 4.9, qd.index, {"Gastos": qd.values}, [AZUL],
-               titulo=f"Gastos {res['mes_label']}")
-        texto(s, 9.4, 2.4, 3.6, 0.5, "Receita destinada ao CF", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 2.9, 3.6, 0.6, brl(res["qd_receita"]), 22, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6, "Obs.: (editar) explicar gastos fora do padrão do mês.", 12)
+        qd_graf = qd[qd != 0]  # como no slide de setembro: só as categorias com gasto
+        if len(qd_graf):
+            barras(s, 0.0, 1.85, 8.22, 4.11, qd_graf.index, {"Gastos": qd_graf.values}, [AZUL], tam=8.1,
+                   fmt_eixo=FMT_MIL, gap=11, raio=0.093)
+        desp_qd = float(qd.sum())
+        for yb, valor, nome in ((2.26, desp_qd, "Despesa Total"), (4.22, res["qd_receita"], "Receita Total")):
+            forma(s, MSO_SHAPE.OVAL, 9.67, yb, 2.68, 1.29, LARANJA_2)
+            texto(s, 9.41, yb + 0.25, 3.2, [brl(valor), nome], 22.7, BRANCO, True, CENTRO)
+        if desp_qd > res["qd_receita"]:
+            texto(s, 9.01, 5.69, 4.3, ["*A diferença da receita para despesa,", "é pago pelo fundo da FPA - Alugueis"],
+                  15.3, PRETO, True)
+        texto(s, 0.10, 6.54, 13.0, [[("Receita:", {"negrito": True}),
+                                    (" Refere-se ao recebimento da arrecadação do NFP.", {})]], 15)
+        texto(s, 0.10, 6.98, 11.0, [[("Despesa", {"negrito": True}), (": (editar)", {})]], 15, alinhar=JUST)
 
-        # Emenda parlamentar
-        s = novo("FINANCEIRO - EMENDA PARLAMENTAR", res["mes_extenso"])
-        em = res["emenda"]
-        if len(em):
-            barras(s, 0.4, 1.6, 8.6, 4.9, em.index, {"Realizado": em.values}, [ROXO],
-                   titulo="Emenda parlamentar, despesas do mês")
-        texto(s, 9.4, 2.4, 3.6, 0.5, "Bolsas pagas no mês", 18, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 9.4, 2.9, 3.6, 0.6, str(res["emenda_bolsas"]), 28, AZUL, True, PP_ALIGN.CENTER)
-        texto(s, 0.5, 6.7, 12.3, 0.6,
-              "Previsto e aporte do projeto não constam na movimentação detalhada: complementar manualmente.", 12)
+    if res["tem_emenda"]:
+        # =============== 14. seção Emenda ===============
+        linhas = (["Projeto Emenda", "Parlamentar -", EMENDA_NOME] if EMENDA_NOME
+                  else ["Projeto Emenda", "Parlamentar"])
+        secao([linhas], 3.87, [1.71])
+
+        # =============== 15. Emenda parlamentar ===============
+        s = slide()
+        texto(s, 0.13, 0.05, 7.5, ["FINANCEIRO - EMENDA PARLAMENTAR -",
+                                   [(mes_ext, {}), ("/", {"negrito": False}), (str(ano), {})]],
+              27, LARANJA, True)
+        meses_em = sorted(set(res.get("emenda_meses") or []))
+        if meses_em:
+            n_exec = (per - pd.Period(meses_em[0], "M")).n + 1
+            texto(s, 5.39, 0.51, 4.5, f"{n_exec}º mês de execução", 23.3, PRETO, True, trk=-3.8)
+        tab = res["emenda_tab"]
+        if tab is not None and len(tab):
+            for xb, cor, valor, nome in ((3.65, C_AZUL_EMENDA, res["emenda_aporte"], "APORTE DO PROJETO"),
+                                         (7.51, C_ROXO, res["emenda_realizado"], "REALIZADO")):
+                forma(s, MSO_SHAPE.OVAL, xb, 1.08, 2.53, 1.01, cor)
+                texto(s, xb - 0.2, 1.30, 2.93, [[(brl(valor), {"negrito": True})], nome], 16, BRANCO,
+                      alinhar=CENTRO)
+            if res["emenda_aporte"]:
+                texto(s, centro(6.69, 1.4), 1.39, 1.4, f"{res['emenda_realizado'] / res['emenda_aporte']:.0%}",
+                      19.6, PRETO, True, CENTRO)
+            texto(s, centro(5.99, 4.0), 2.18, 4.0, "Emenda Parlamentar", 10.7, PRETO, True, CENTRO, trk=0)
+            legenda(s, 5.99, 2.52, [("Previsto", AZUL), ("Realizado", C_ROXO)], 7.1, 0.08)
+            barras(s, 2.36, 2.68, 7.28, 3.63, tab["rubrica"],
+                   {"Previsto": tab["previsto"], "Realizado": tab["realizado"]}, [AZUL, C_ROXO], tam=7.1,
+                   fmt_eixo=FMT_MIL, gap=22, raio=0.04, pcts={1: list(tab["pct_realizado"])})
+        else:
+            em = res["emenda"]
+            if len(em):
+                texto(s, centro(5.99, 4.0), 2.18, 4.0, "Emenda Parlamentar", 10.7, PRETO, True, CENTRO, trk=0)
+                legenda(s, 5.99, 2.52, [("Realizado", C_ROXO)], 7.1, 0.08)
+                barras(s, 2.36, 2.68, 7.28, 3.63, em.index, {"Realizado": em.values}, [C_ROXO], tam=7.1,
+                       fmt_eixo=FMT_MIL, gap=22, raio=0.04)
+        if res["emenda_bolsas"]:
+            texto(s, 2.4, 6.8, 9.0, f"NOTA: Neste mês de {mes_ext.lower()}, houve o pagamento de "
+                                    f"{res['emenda_bolsas']} bolsas para os alunos.", 12, PRETO, True)
 
     buf = io.BytesIO()
     prs.save(buf)
@@ -724,47 +1414,52 @@ def interface():
 
     st.title("Indicadores financeiros")
     st.write("Envie o **relatório financeiro** exportado do OngSys (o original ou a versão editada) e a "
-             "**planilha de mapeamento de rubricas**. A movimentação detalhada é opcional e serve para os "
-             "slides de FPA próprio, Quebrada Digital e Emenda parlamentar. Os dados são processados na "
-             "memória e não ficam salvos.")
+             "**planilha de mapeamento de rubricas**. Os outros arquivos são opcionais e liberam mais slides. "
+             "Os dados são processados na memória e não ficam salvos.")
 
-    fin_arq = st.file_uploader("Relatório financeiro do OngSys (.xls ou .xlsx)", type=["xls", "xlsx"])
-    mapa_arq = st.file_uploader("Mapeamento de rubricas (colunas: Rubrica, Grupo)",
-                                type=["csv", "xlsx", "xls"])
-    mov_arq = st.file_uploader("Movimentação detalhada (opcional: FPA próprio, Quebrada Digital e Emenda)",
+    fin_arqs = st.file_uploader("Relatório financeiro do OngSys (pode enviar vários meses)",
+                                type=["xls", "xlsx"], accept_multiple_files=True)
+    mapa_arqs = st.file_uploader("Mapeamento de rubricas (uma ou mais Estruturas: Projeto, Rubrica, Grupo)",
+                                 type=["csv", "xlsx", "xls"], accept_multiple_files=True)
+    orc_arq = st.file_uploader("Orçamento POT (opcional: projetado x realizado, acumulado e insumos)",
                                type=["xls", "xlsx"])
+    mapa_orc_arqs = st.file_uploader("Estrutura do orçamento POT (opcional: mapeamento usado no orçamento; "
+                                     "se não enviar, usa o mapeamento de rubricas)",
+                                     type=["csv", "xlsx", "xls"], accept_multiple_files=True)
+    mov_arqs = st.file_uploader("Movimentação detalhada (opcional: FPA próprio, Quebrada Digital e Emenda)",
+                                type=["xls", "xlsx"], accept_multiple_files=True)
+    orc_em_arq = st.file_uploader("Orçamento Emenda parlamentar (opcional: previsto x realizado)",
+                                  type=["xls", "xlsx"])
     with st.expander("Opções"):
-        incluir = st.checkbox("Incluir provisões (rubricas 3.x) na despesa por área (como no relatório oficial)",
-                              value=True)
         geral = st.checkbox("Somar o CF '1 - GERAL' em Glicério (como no slide de agosto)", value=True)
-        proj_arq = st.file_uploader("Despesa projetada do mês (opcional, colunas: area, projetado)",
-                                    type=["csv", "xlsx", "xls"])
-        hist_arq = st.file_uploader("Planilha resumida do mês anterior (opcional, para as séries)",
+        hist_arq = st.file_uploader("Planilha resumida de um mês anterior (opcional: séries e acumulados)",
                                     type=["xlsx"])
-    if not fin_arq or not mapa_arq:
+    if not fin_arqs or not mapa_arqs:
         st.info("Envie o relatório financeiro e a planilha de mapeamento para continuar.")
         st.stop()
 
+    par = lambda arqs: [(a.getvalue(), a.name) for a in arqs]
     try:
-        mapa = ler_mapa_rubricas(mapa_arq.getvalue(), mapa_arq.name)
-        fin, info = ler_relatorio_financeiro(fin_arq.getvalue(), fin_arq.name, mapa)
-        mov = ler_movimentacao(mov_arq.getvalue(), mov_arq.name, mapa) if mov_arq else None
-        proj = ler_projetado(proj_arq.getvalue(), proj_arq.name) if proj_arq else None
+        mapa = ler_mapas(par(mapa_arqs))
+        fin, info = ler_relatorios(par(fin_arqs), mapa)
+        mov = ler_movimentacoes(par(mov_arqs or []), mapa)
+        orc = ler_orcamento(orc_arq.getvalue(), orc_arq.name) if orc_arq else None
+        orc_em = ler_orcamento(orc_em_arq.getvalue(), orc_em_arq.name) if orc_em_arq else None
         hist = ler_historico(hist_arq.getvalue()) if hist_arq else None
-        res = processar(fin, mov, incluir, proj, hist, info)
+        mapa_orc = ler_mapas(par(mapa_orc_arqs)) if mapa_orc_arqs else None
+        res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
         xlsx = gerar_xlsx(res, geral)
         pptx = gerar_pptx(res, geral)
     except Exception as e:
         st.error(f"Não consegui processar os arquivos: {e}")
         st.stop()
 
-    st.success(f"Mês identificado: {res['mes_extenso']}")
-    st.caption(f"Mapeamento de rubricas aplicado: {mapa_arq.name} ({len(mapa)} rubricas).")
-    if res["aviso_mes"]:
-        st.warning(res["aviso_mes"])
+    st.success(f"Mês de referência: {res['mes_extenso']}")
+    st.caption(f"Mapeamento de rubricas aplicado: {', '.join(a.name for a in mapa_arqs)} ({len(mapa)} rubricas).")
+    for aviso in res["avisos"]:
+        st.warning(aviso)
     if not res["tem_mov"]:
-        st.info("Sem a movimentação detalhada, os slides de FPA próprio, Quebrada Digital e Emenda "
-                "não foram gerados.")
+        st.info("Sem a movimentação detalhada do mês, os slides de FPA próprio e Quebrada Digital não foram gerados.")
     c1, c2 = st.columns(2)
     c1.download_button("Baixar planilha resumida", xlsx,
                        file_name=f"indicadores_resumo_{res['mes_key']}.xlsx",
@@ -780,11 +1475,14 @@ def interface():
     if len(res["nao_mapeadas"]):
         st.warning("Há despesas com rubrica sem grupo na planilha de mapeamento. Elas não entram nas 6 áreas.")
         st.dataframe(res["nao_mapeadas"], hide_index=True)
+    if res["tem_orc"] and len(res["orc_pendencias"]):
+        st.warning("Há rubricas do orçamento sem grupo na planilha de mapeamento. Elas ficam fora do projetado.")
+        st.dataframe(res["orc_pendencias"], hide_index=True)
 
     st.subheader("Pré-visualização")
     a, b, c = st.columns(3)
     a.caption("Despesa por área")
-    a.bar_chart(res["area"].set_index("area")["realizado"])
+    a.bar_chart(res["area"].set_index("area")[["realizado"] + (["projetado"] if res["tem_orc"] else [])])
     b.caption("Custo por CF")
     b.bar_chart(tabela_cf(res, geral).set_index("cf")["valor"])
     c.caption("Gasto por curso")
@@ -792,34 +1490,41 @@ def interface():
 
 
 def cli(args):
-    def opcao(flag):
-        if flag not in args:
-            return None
-        i = args.index(flag)
-        if i + 1 >= len(args):
-            sys.exit(f"Erro: faltou o arquivo depois de {flag}.")
-        return args[i + 1]
+    flags_validas = ("--mapa", "--mapa-orc", "--mov", "--orcamento", "--orc-emenda", "--hist")
+    pos, flags = [], {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--"):
+            if a not in flags_validas:
+                sys.exit(f"Erro: opção desconhecida {a}. Opções: {', '.join(flags_validas)}.")
+            if i + 1 >= len(args):
+                sys.exit(f"Erro: faltou o arquivo depois de {a}.")
+            flags.setdefault(a, []).append(args[i + 1])
+            i += 2
+        else:
+            pos.append(a)
+            i += 1
 
     def abrir(p):
         with open(p, "rb") as f:
-            return f.read()
+            return f.read(), p
 
-    arq = args[0]
-    p = opcao("--mapa")
-    if not p:
+    if not flags.get("--mapa"):
         sys.exit("Erro: informe a planilha de mapeamento de rubricas com --mapa arquivo.xlsx.")
-    mapa = ler_mapa_rubricas(abrir(p), p)
-    fin, info = ler_relatorio_financeiro(abrir(arq), arq, mapa)
-    p = opcao("--mov")
-    mov = ler_movimentacao(abrir(p), p, mapa) if p else None
-    p = opcao("--projetado")
-    proj = ler_projetado(abrir(p), p) if p else None
-    p = opcao("--hist")
-    hist = ler_historico(abrir(p)) if p else None
-    res = processar(fin, mov, "--sem-provisoes" not in args, proj, hist, info)
-    print(res["verificacoes"].to_string(index=False))
-    if res["aviso_mes"]:
-        print("ATENÇÃO:", res["aviso_mes"])
+    mapa = ler_mapas([abrir(p) for p in flags["--mapa"]])
+    fin, info = ler_relatorios([abrir(p) for p in pos], mapa)
+    mov = ler_movimentacoes([abrir(p) for p in flags.get("--mov", [])], mapa)
+    orc = ler_orcamento(*abrir(flags["--orcamento"][-1])) if "--orcamento" in flags else None
+    orc_em = ler_orcamento(*abrir(flags["--orc-emenda"][-1])) if "--orc-emenda" in flags else None
+    hist = ler_historico(abrir(flags["--hist"][-1])[0]) if "--hist" in flags else None
+    mapa_orc = ler_mapas([abrir(p) for p in flags["--mapa-orc"]]) if "--mapa-orc" in flags else None
+    res = processar(fin, mapa, mov, orc, orc_em, hist, info, mapa_orc)
+    v = res["verificacoes"].copy()
+    v["valor"] = v["valor"].map(lambda x: f"{x:,.2f}")
+    print(v.to_string(index=False))
+    for aviso in res["avisos"]:
+        print("ATENÇÃO:", aviso)
     nomes = (f"indicadores_resumo_{res['mes_key']}.xlsx", f"indicadores_slides_{res['mes_key']}.pptx")
     with open(nomes[0], "wb") as f:
         f.write(gerar_xlsx(res))
