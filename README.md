@@ -69,6 +69,7 @@ Altere a coluna **Grupo** da planilha de mapeamento. Vale para todos os lançame
 
 - Rubrica **sem grupo** fica fora das 6 áreas e aparece na aba **Pendências**.
 - Rubrica com grupo **"-"** ou **"Pagto provisão"** também fica fora das 6 áreas. O total aparece em **Verificações → Detalhes técnicos**.
+- **Férias, 13º, rescisões e processos trabalhistas** do POT (rubricas 2.1.01.01.020 a 032 e 035) ficam sempre no grupo "Pagto provisão", qualquer que seja o grupo na planilha. São pagos com dinheiro da conta de provisão (poupança) e não entram no anexo da conta corrente. Saem da despesa do mês, do acumulado e do acompanhamento mensal e aparecem no slide **POT: conta de provisão**. Continuam no custo por CF. A lista fica em `PAGTO_PROVISAO`, no começo do `app_indicadores.py`.
 
 ### Avisos comuns
 
@@ -78,6 +79,7 @@ Altere a coluna **Grupo** da planilha de mapeamento. Vale para todos os lançame
 | "O 'Orçamento TOTAL' … estava somando a coluna de realizado" | O app já descontou. Corrija a fórmula na planilha. |
 | "Dois arquivos trazem o mesmo mês" / "O arquivo … foi enviado duas vezes" | Envie cada mês uma vez só. |
 | "Não encontrei estas colunas" | O cabeçalho foi alterado ou o arquivo foi para o campo errado. |
+| "A planilha resumida enviada foi gerada por uma versão anterior do app" | Gere de novo a planilha resumida desses meses: nas versões antigas, férias, 13º e rescisões podiam estar somados em Pessoal. |
 | "… não parece ser uma planilha de mapeamento de rubricas" | Foi enviado outro arquivo (orçamento, relatório) no campo do mapeamento. |
 | "Não consegui abrir …" | O arquivo está vazio, corrompido ou não é uma planilha Excel. |
 
@@ -130,7 +132,7 @@ E perto de `gerar_pptx`, a cada novo aditivo ou emenda:
 
 | Constante | Para que serve |
 |---|---|
-| `ADITIVO` | Nome do aditivo nos títulos (ex.: "8/9") |
+| `ADITIVO` | Nome do aditivo nos títulos (ex.: "10 - 2026/2027") |
 | `ADITIVO_DIA_INICIO` | Dia de início do aditivo no 1º mês (`None` se começou no dia 1) |
 | `EMENDA_NOME` | Nome que aparece na capa da seção da Emenda |
 | `EMENDA_INICIO` | 1º mês de execução da Emenda (ex.: `"2026-01"`) |
