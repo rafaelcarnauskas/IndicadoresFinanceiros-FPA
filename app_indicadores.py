@@ -55,9 +55,26 @@ GRUPO_ALIAS = {
 FORA = "Não mapeada"
 
 # O grupo de cada rubrica vem da planilha de mapeamento: é ela que decide o que entra
-# em cada área (inclusive provisões e pagamentos de provisão). Regras fixas do app:
+# em cada área (inclusive provisões). Regras fixas do app:
 #   - o custo por CF não usa provisões (rubricas 3.x);
-#   - rescisões = rubricas com "rescisão" no nome, sem provisões.
+#   - rescisões = rubricas com "rescisão" no nome, sem provisões;
+#   - as rubricas de PAGTO_PROVISAO ficam sempre no grupo "Pagto provisão" (ver abaixo).
+PROV = "Pagto provisão"
+
+# Férias, 13º, rescisões e processos trabalhistas do POT são pagos na conta corrente com dinheiro
+# que sai da conta de provisão (poupança). Por isso não entram no anexo da conta corrente nem no
+# acompanhamento mensal: ficam fora das 6 áreas, qualquer que seja o grupo na planilha de
+# mapeamento (a Estrutura do orçamento põe essas rubricas em Pessoal), e têm slide próprio.
+# Continuam no custo por CF. Rubrica -> categoria no slide da conta de provisão.
+PAGTO_PROVISAO = {
+    "2.1.01.01.020": "Férias", "2.1.01.01.021": "Férias", "2.1.01.01.028": "Férias",
+    "2.1.01.01.022": "13º salário", "2.1.01.01.023": "13º salário", "2.1.01.01.029": "13º salário",
+    "2.1.01.01.024": "Rescisões", "2.1.01.01.025": "Rescisões", "2.1.01.01.026": "Rescisões",
+    "2.1.01.01.027": "Rescisões", "2.1.01.01.030": "Rescisões",
+    "2.1.01.01.032": "Processos trabalhistas", "2.1.01.01.035": "Processos trabalhistas",
+    "2.1.01.01.031": "Outros",
+}
+CATEGORIAS_PROVISAO = ["Rescisões", "Férias", "13º salário", "Processos trabalhistas"]
 
 # rubricas de insumos por curso (ordem do slide)
 CURSOS = {
@@ -374,6 +391,7 @@ def ler_relatorio_financeiro(conteudo: bytes, nome_arquivo: str, mapa: dict):
     df.loc[df["proj"] == "", "proj"] = df.loc[df["proj"] == "", "projeto"].map(_proj)
     df["cf_num"] = df["cf"].str.split(" - ", n=1).str[0].str.strip()
     df["area"] = _aplicar_mapa(df["proj"], df["cod"], mapa)
+    df.loc[df["projeto"].str.upper().str.contains("POT") & df["cod"].isin(PAGTO_PROVISAO), "area"] = PROV
     df["provisao"] = df["cod"].str.startswith("3.")
     return _atribuir_mes(df, nome_arquivo).reset_index(drop=True), info
 
@@ -528,6 +546,7 @@ def _historico_dos_arquivos(pot, mov, emenda):
         regs.append((m, "POT II - despesa 6 áreas", float(a.sum())))
         sp = g[~g["provisao"]]
         regs.append((m, "POT II - rescisões", _soma(sp[_resc(sp)], "valor")))
+        regs.append((m, "POT II - pagto provisão", _soma(sp[sp["area"] == PROV], "valor")))
         ins = sp[sp["cod"].isin(INSUMOS)].groupby("cod")["valor"].sum()
         regs += [(m, f"POT II - insumo - {n}", float(ins.get(c, 0.0))) for c, n in INSUMOS.items()]
     if mov is not None:
@@ -562,6 +581,7 @@ def _historico_do_orcamento(orc, meses, mapa, proj):
     """Valores dos meses informados nas colunas "Realizado mês/ano" do orçamento, no formato do Historico."""
     d = orc["realizado"].rename(columns={"desc": "rubrica"})
     d["area"] = _aplicar_mapa(pd.Series([proj] * len(d), index=d.index), d["cod"], mapa)
+    d.loc[d["cod"].isin(PAGTO_PROVISAO), "area"] = PROV
     partes = [d[["cod", "rubrica", "area"]].assign(mes=m, valor=d[m], provisao=d["cod"].str.startswith("3."))
               for m in meses]
     d = pd.concat(partes, ignore_index=True)
@@ -609,6 +629,15 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
 
     # histórico: planilha anterior + todos os meses dos arquivos
     novo = _historico_dos_arquivos(pot, mov, emenda)
+    if historico_anterior is not None and len(historico_anterior):
+        ha = historico_anterior
+        m6 = set(ha.loc[ha["indicador"] == "POT II - despesa 6 áreas", "mes"])
+        velhos = sorted(m6 - set(ha.loc[ha["indicador"] == "POT II - pagto provisão", "mes"]) - set(meses_pot))
+        if velhos:
+            avisos.append(f"A planilha resumida enviada foi gerada por uma versão anterior do app "
+                          f"({', '.join(_rotulo(m) for m in velhos)}). Se nela férias, 13º, rescisões e processos "
+                          "trabalhistas estavam somados em Pessoal, o acumulado fica maior: gere de novo a "
+                          "planilha resumida desses meses com esta versão.")
     meses_mov = sorted(mov["mes"].unique()) if mov is not None else []
     meses_em = sorted(emenda["mes"].unique()) if emenda is not None else []
     H = _juntar_historico(historico_anterior, novo, meses_pot, meses_mov, meses_em)
@@ -624,10 +653,13 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
         if candidatos:
             h_orc, sem_grupo = _historico_do_orcamento(orc_pot, candidatos, mapa, proj_pot)
             tot_orc = h_orc[h_orc["indicador"] == ind].set_index("mes")["valor"]
+            prov_orc = h_orc[h_orc["indicador"] == "POT II - pagto provisão"].set_index("mes")["valor"]
             usar = [m for m in candidatos if m not in ja_tem.index]
             for m in candidatos:
                 if m in usar:
-                    notas.append(f"Realizado de {_rotulo(m)} lido da planilha de orçamento: {brl(tot_orc[m])}.")
+                    extra = (f" nas 6 áreas, mais {brl(prov_orc[m])} pagos com a conta de provisão"
+                             if abs(prov_orc.get(m, 0.0)) >= 0.01 else "")
+                    notas.append(f"Realizado de {_rotulo(m)} lido da planilha de orçamento: {brl(tot_orc[m])}{extra}.")
                 elif abs(ja_tem[m] - tot_orc[m]) >= 1:
                     avisos.append(f"O realizado de {_rotulo(m)} na planilha de orçamento ({brl(tot_orc[m])}) é "
                                   f"diferente do que veio no relatório ou na planilha resumida ({brl(ja_tem[m])}). "
@@ -689,6 +721,12 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
     res["rescisoes"] = rescisoes
     res["demais_rh"] = float(tab_area.loc[tab_area["area"] == "Pessoal", "realizado"].iloc[0]
                              - resc_em_pessoal)
+    # pagamentos feitos com dinheiro da conta de provisão (fora das 6 áreas)
+    prov_mes = sem_prov[sem_prov["area"] == PROV]
+    por_cat = prov_mes.groupby(prov_mes["cod"].map(PAGTO_PROVISAO).fillna("Outros"))["valor"].sum()
+    cats = CATEGORIAS_PROVISAO + (["Outros"] if abs(float(por_cat.get("Outros", 0.0))) >= 0.01 else [])
+    res["provisao_mes"] = pd.DataFrame({"tipo": cats, "valor": [float(por_cat.get(c, 0.0)) for c in cats]})
+    res["pagto_provisao"] = _soma(prov_mes, "valor")
 
     # 5) acumulado do aditivo (precisa do Orçamento POT)
     meses_com_dados = sorted(H.loc[H["indicador"] == "POT II - despesa 6 áreas", "mes"].unique())
@@ -699,6 +737,7 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
         com = [m for m in janela if m in meses_com_dados]
         falta = [m for m in janela if m not in meses_com_dados]
         res["meses_aditivo"] = janela
+        res["total_meses_aditivo"] = len(orc_pot["meses"]) or len(janela)
         res["meses_sem_dados"] = falta
         res["n_mes_aditivo"] = janela.index(mes_key) + 1 if mes_key in janela else None
         if falta:
@@ -722,6 +761,7 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
         ins["pct_realizado"] = np.where(ins["projetado"] > 0, ins["realizado"] / ins["projetado"], np.nan)
         res["insumos"] = ins
         res["rescisoes_acum"] = hv("POT II - rescisões", janela)
+        res["provisao_acum"] = hv("POT II - pagto provisão", janela)
         res["periodo_acum"] = f"{_rotulo(janela[0])} a {_rotulo(janela[-1])}" if janela else ""
         pend = orc_l[(orc_l["area"] == FORA) & (orc_l["total"] != 0)]
         res["orc_pendencias"] = pend[["cod", "desc", "total"]].reset_index(drop=True)
@@ -730,6 +770,7 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
     else:
         meses_r = sorted(H.loc[H["indicador"] == "POT II - rescisões", "mes"].unique())
         res["rescisoes_acum"] = hv("POT II - rescisões")
+        res["provisao_acum"] = hv("POT II - pagto provisão", meses_r)
         res["periodo_acum"] = f"{_rotulo(meses_r[0])} a {_rotulo(meses_r[-1])}" if meses_r else ""
 
     # 6 e 7) FPA próprio e Quebrada Digital (movimentação do mês de referência)
@@ -809,7 +850,9 @@ def processar(fin, mapa, mov=None, orc_pot=None, orc_emenda=None, historico_ante
         (f"Despesa POT II em {res['mes_label']} (tudo)", _soma(pot_mes, "valor"), ""),
         ("Provisões (rubricas 3.x)", _soma(pot_mes[pot_mes["provisao"]], "valor"),
          "Entram nas 6 áreas só se a planilha de mapeamento der um grupo a elas. Nunca entram no custo por CF."),
-        ("Pagamento de provisão (grupo 'Pagto provisão')", pagto_prov, "Fora das 6 áreas; entra no custo por CF."),
+        ("Pagamentos da conta de provisão (grupo 'Pagto provisão')", pagto_prov,
+         "Férias, 13º, rescisões e processos trabalhistas: fora das 6 áreas, com slide próprio; "
+         "entram no custo por CF."),
         ("Despesas em grupos fora das 6 áreas", _soma(fora_areas, "valor"),
          "Grupos como '-' ou 'Pagto provisão' na planilha de mapeamento."),
         ("Despesa realizada nas 6 áreas", res["realizado_total"], ""),
@@ -859,7 +902,11 @@ def gerar_xlsx(res, somar_geral_em_glicerio=True) -> bytes:
     resumo += [("POT II", f"Despesa realizada: {r.area}", r.realizado) for r in res["area"].itertuples()]
     resumo += [("POT II", f"Custo por CF: {r.cf}", r.valor) for r in cf.itertuples()]
     resumo += [("POT II", f"Gasto por curso: {r.curso}", r.valor) for r in res["curso"].itertuples()]
-    resumo += [("POT II", "Rescisões do mês", res["rescisoes"]),
+    resumo += [("POT II", "Pagamentos da conta de provisão do mês", res["pagto_provisao"])]
+    resumo += [("POT II", f"Conta de provisão: {r.tipo}", r.valor) for r in res["provisao_mes"].itertuples()]
+    resumo += [("POT II", f"Pagamentos da conta de provisão acumulados ({res['periodo_acum']})",
+                res["provisao_acum"]),
+               ("POT II", "Rescisões do mês", res["rescisoes"]),
                ("POT II", "Demais gastos com RH", res["demais_rh"]),
                ("POT II", f"Rescisões acumuladas ({res['periodo_acum']})", res["rescisoes_acum"])]
     if res["tem_orc"]:
@@ -924,7 +971,7 @@ def gerar_xlsx(res, somar_geral_em_glicerio=True) -> bytes:
 # ----------------------------------------------------------------------------
 # logo usado nos slides: deixe o arquivo logo_fpa.png na mesma pasta deste script
 LOGO_FPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_fpa.png")
-ADITIVO = "8/9"            # nome do aditivo nos títulos do POT
+ADITIVO = "10 - 2026/2027"  # nome do aditivo nos títulos do POT
 ADITIVO_DIA_INICIO = 15    # o aditivo começou no dia 15 do 1º mês (None se começou no dia 1)
 EMENDA_NOME = "Janaina"    # aparece na capa da seção da Emenda ("" para não mostrar)
 EMENDA_INICIO = "2026-01"  # 1º mês de execução da Emenda (set/26 = 9º mês); "" = 1º mês com dados
@@ -941,7 +988,7 @@ SLIDES = {
     "pot_mensal": "POT: mensal",
     "pot_insumos": "POT: insumos",
     "pot_cf": "POT: CF e cursos",
-    "pot_resc": "POT: rescisões",
+    "pot_resc": "POT: conta de provisão",
     "fpa": "FPA próprio",
     "qd": "Quebrada Digital",
     "emenda": "Emenda",
@@ -1349,7 +1396,7 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
     if tem_proj:
         legenda(s, 3.48, 2.07, [("Despesa projetada", C_CIANO), ("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
         pct = res["realizado_total"] / res["projetado_total"] if res["projetado_total"] else 0
-        texto(s, centro(3.84, 4.5), 2.33, 4.5, f"{pct:.0%}  despesa projetada", 18.7, AZUL, alinhar=CENTRO)
+        texto(s, centro(3.84, 4.5), 2.33, 4.5, f"{pct:.0%}  realizado", 18.7, AZUL, alinhar=CENTRO)
         vals = [res["projetado_total"], res["realizado_total"]]
         barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa projetada", "Despesa realizada"], {"Valor": vals},
                [C_CIANO], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=11, raio=0.136, rotulos="dentro",
@@ -1358,13 +1405,15 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
         legenda(s, 3.48, 2.07, [("Despesa realizada", C_AZUL_ESC)], 15.1, 0.21)
         barras(s, 0.36, 2.62, 6.31, 4.58, ["Despesa realizada"], {"Valor": [res["realizado_total"]]},
                [C_AZUL_ESC], vertical=True, tam=15.1, fmt_eixo=FMT_MI, gap=60, raio=0.136, rotulos="dentro")
+    texto(s, centro(3.84, 6.0), 1.55, 6.0, f"Aditivo {ADITIVO}", 16, PRETO, True, CENTRO, trk=0)
     texto(s, centro(9.99, 5.0), 1.08, 5.0, "Despesa por rúbrica", 20, PRETO, True, CENTRO)
+    texto(s, centro(9.99, 6.0), 1.5, 6.0, "Sem os pagamentos da conta de provisão", 11, PRETO, alinhar=CENTRO)
     nomes = ["Departamento Pessoal" if n == "Pessoal" else n for n in a["area"]]
     barras(s, 6.89, 1.81, 6.44, 5.41, nomes, {"Realizado": a["realizado"]}, [C_BARRA], tam=10.7,
            fmt_eixo=FMT_MI, gap=19, raio=0.107, rotulos="fora")
 
     if res["tem_orc"]:
-        n, tot = res["n_mes_aditivo"], len(res["meses_aditivo"])
+        n, tot = res["n_mes_aditivo"], res["total_meses_aditivo"]
         qual = ("último mês" if n == tot else "penúltimo mês" if n == tot - 1 else f"{n}º mês") if n else mes_ext
         janela = res["meses_aditivo"]
 
@@ -1394,7 +1443,8 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
             periodo = f"{inicio} à {_rotulo(janela[-1])}"
         else:
             periodo = res["periodo_acum"]
-        texto(s, 0.2, 0.91, 12.93, f"Acompanhamento mensal - aditivo {ADITIVO} ({periodo})", 22.7, PRETO, True,
+        tit = f"Acompanhamento mensal - aditivo {ADITIVO} ({periodo})"
+        texto(s, 0.2, 0.91, 12.93, tit, 22.7 if len(tit) <= 70 else 18.5, PRETO, True,
               CENTRO, trk=-2.8)
         legenda(s, 6.67, 2.10, [("Despesa do mês", C_VERMELHO), ("Saldo no mês", AZUL)], 14.4, 0.20)
         me = res["mensal"]
@@ -1440,24 +1490,35 @@ def gerar_pptx(res, somar_geral_em_glicerio=True, slides=None) -> bytes:
     texto(s, 7.32, 6.58, 5.98, "(editar)", 14.4, alinhar=JUST)
 
     marca("pot_resc")
-    # =============== 9. rescisões ===============
+    # =============== 9. pagamentos da conta de provisão ===============
+    # férias, 13º, rescisões e processos trabalhistas: pagos com dinheiro da conta de provisão (poupança),
+    # por isso ficam fora do slide de despesa do mês. Os dois slides somados dão o gasto total com pessoal.
     s = slide()
     texto(s, 0.23, 0.21, 6.0, "POT Redenção", 37.3, LARANJA, True)
     texto(s, 0.23, 0.81, 6.0, f"{mes_abr}/ {ano}", 28, LARANJA)
-    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 0.25, 1.70, 3.50, 0.62, C_PILULA, [0.2])
+    forma(s, MSO_SHAPE.ROUNDED_RECTANGLE, 0.25, 1.70, 5.0, 0.62, C_PILULA, [0.2])
     ini, _, fim = res["periodo_acum"].partition(" a ")
     per_resc = f"{ini[:3].lower()}./{ini[4:]} a {fim[:3].lower()}/{fim[4:]}" if fim else res["periodo_acum"]
-    texto(s, 0.1, 1.75, 3.8, f"Gastos com rescisões ({per_resc})", 13.0, LARANJA_2, alinhar=CENTRO)
-    texto(s, 0.1, 1.94, 3.8, brl(res["rescisoes_acum"]), 17.2, LARANJA_2, True, CENTRO)
-    texto(s, 3.80, 2.11, 3.9, "OBS: Dados por regime de caixa", 13.3, PRETO, True)
-    texto(s, centro(3.83, 5.0), 2.94, 5.0, "Rescisões - Série histórica", 16, PRETO, True, CENTRO, trk=0)
-    rot, ser = serie_mensal(["POT II - rescisões"])
+    texto(s, 0.1, 1.75, 5.3, f"Pagamentos da conta de provisão ({per_resc})", 13.0, LARANJA_2, alinhar=CENTRO)
+    texto(s, 0.1, 1.94, 5.3, brl(res["provisao_acum"]), 17.2, LARANJA_2, True, CENTRO)
+    texto(s, 0.25, 2.45, 5.0, "OBS: Dados por regime de caixa", 13.3, PRETO, True)
+    texto(s, centro(3.98, 7.0), 2.94, 7.0, "Pagamentos da conta de provisão - Série histórica", 16, PRETO, True,
+          CENTRO, trk=0)
+    rot, ser = serie_mensal(["POT II - pagto provisão"])
     if rot:
         barras(s, 0.0, 3.25, 7.96, 4.2, rot, ser, [C_RESC], vertical=True, tam=10.7, tam_rot=6.7, fmt_eixo=FMT_MIL,
                gap=10, raio=0.041, rotulos="fora", rot_cats=-45)
-    texto(s, centro(10.5, 5.0), 1.32, 5.0, f"Proporção de gastos - {mes_ext} {aa}", 16, PRETO, True, CENTRO, trk=0)
-    barras(s, 7.96, 1.62, 5.11, 5.21, ["Demais gastos com RH", "Rescisões"],
-           {"Valor": [res["demais_rh"], res["rescisoes"]]}, [C_ROXO], tam=10.7, fmt_eixo=FMT_MI1, gap=11, raio=0.127)
+    texto(s, centro(10.5, 5.2), 0.98, 5.2, f"Pagamentos da provisão - {mes_ext} {aa}", 16, PRETO, True, CENTRO,
+          trk=0)
+    pm = res["provisao_mes"]
+    barras(s, 7.96, 1.30, 5.11, 4.25, list(pm["tipo"]), {"Valor": list(pm["valor"])}, [C_ROXO], tam=10.7,
+           fmt_eixo=FMT_MIL, gap=11, raio=0.127)
+    pessoal = float(res["area"].loc[res["area"]["area"] == "Pessoal", "realizado"].iloc[0])
+    texto(s, 8.1, 5.72, 5.0, [[("Departamento Pessoal (slide do mês): ", {}), (brl(pessoal), {"negrito": True})],
+                              [("Pagamentos da conta de provisão: ", {}), (brl(res["pagto_provisao"]), {"negrito": True})],
+                              [("Total com pessoal: ", {"negrito": True}),
+                               (brl(pessoal + res["pagto_provisao"]), {"negrito": True})]],
+          11.5, PRETO, trk=0, entrelinha=1.2)
 
     if res["tem_mov"]:
         marca("secao_fpa")
@@ -1791,8 +1852,10 @@ def interface():
     k3.metric("Execução do projetado",
               f"{res['realizado_total'] / proj:.0%}".replace(".", ",") if tem_proj else "—", border=True,
               help="Despesa realizada ÷ projetada no mês." if tem_proj else "Envie o Orçamento POT.")
-    k4.metric("Rescisões do mês", _compacto(res["rescisoes"]), border=True,
-              help=_md(f"{brl(res['rescisoes'])} · acumulado {res['periodo_acum']}: {brl(res['rescisoes_acum'])}"))
+    k4.metric("Conta de provisão", _compacto(res["pagto_provisao"]), border=True,
+              help=_md(f"Férias, 13º, rescisões e processos trabalhistas pagos com a conta de provisão: "
+                       f"{brl(res['pagto_provisao'])}. Ficam fora da despesa realizada. "
+                       f"Acumulado {res['periodo_acum']}: {brl(res['provisao_acum'])}"))
 
     for nota in res["notas"]:
         st.info(_md(nota))
@@ -1839,9 +1902,8 @@ def interface():
         g3, g4 = st.columns(2, gap="large")
         g3.markdown("**Gasto por curso**")
         g3.altair_chart(_grafico_barras(res["curso"], "curso", {"valor": "Gasto"}), width="stretch")
-        g4.markdown("**Gastos com RH**")
-        rh = pd.DataFrame({"tipo": ["Demais gastos com RH", "Rescisões"],
-                           "valor": [res["demais_rh"], res["rescisoes"]]})
+        g4.markdown("**Pagamentos da conta de provisão**")
+        rh = res["provisao_mes"]
         g4.altair_chart(_grafico_barras(rh, "tipo", {"valor": "Valor"}), width="stretch")
 
     with t_verif:
